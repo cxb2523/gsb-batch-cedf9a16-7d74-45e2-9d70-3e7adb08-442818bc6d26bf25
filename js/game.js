@@ -56,6 +56,38 @@ export function createGame(seed = 1) {
   return state;
 }
 
+/** 重开时必须清空的全部集合——旧局的待生成队列、在场单位、飞行物、特效、飘字、事件 */
+const RESET_COLLECTIONS = ["pending", "enemies", "projectiles", "particles", "floats", "towers", "events"];
+
+/**
+ * 一次完整的对局收尾 + 重开：在**同一个 state 对象**上把对局复位到开局。
+ *
+ * 旧实现的重开只是 `state = createGame()`：逻辑上换了对象，但界面层仍握着
+ * 旧 state 派生的选中塔 id、检查面板 DOM 缓存、结算面板缓存与悬停格，
+ * 差量 HUD 的 prev 缓存也还停在旧局数值上——新局可能沿用旧 DOM / 旧塔引用。
+ *
+ * 这里把"收尾"做在逻辑层：
+ *   1. 先把旧局所有集合原地清空（任何还握着旧数组引用的代码看到的都是空队列）；
+ *   2. 再用 createGame 的初始字段整体覆盖标量与嵌套对象，
+ *      波次 / 金币 / 生命 / 布防倒计时 / 暂停 / 倍速 / 统计 / id 计数器全部归位；
+ *   3. 删掉开波时才挂的 waveStartTime 等派生字段，避免新局读到旧时间基准。
+ * 返回同一个 state，方便 UI 与测试链式使用。
+ */
+export function restartGame(state, seed) {
+  const next = createGame(seed ?? state.seed ?? 1);
+  for (const key of RESET_COLLECTIONS) {
+    const arr = state[key];
+    if (Array.isArray(arr)) arr.length = 0;
+  }
+  Object.assign(state, next);
+  // waveStartTime 不是 createGame 的字段，只在 startWave 时挂到 state 上
+  delete state.waveStartTime;
+  return state;
+}
+
+/** 语义别名：测试与外部句柄可以按"重置"理解同一个收尾入口 */
+export const resetGame = restartGame;
+
 function emit(state, type, payload = {}) {
   state.events.push({ type, ...payload });
 }
@@ -408,6 +440,9 @@ export function togglePause(state) {
 
 export function cycleSpeed(state) {
   if (!allowedActions(state).speed) return { ok: false, reason: "对局已结束" };
+  // 暂停是"时间冻结"而非"慢放"：暂停期间切倍速会让恢复后的步长语义混乱，
+  // 与开波 / 升级 / 拆除一样在动作函数内部直接拒绝（准入表只管是否终局）。
+  if (state.paused) return { ok: false, reason: "暂停中不能切换倍速" };
   const i = SPEEDS.indexOf(state.speed);
   state.speed = SPEEDS[(i + 1) % SPEEDS.length];
   return { ok: true, speed: state.speed };

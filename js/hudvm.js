@@ -38,7 +38,9 @@ export function hudViewModel(state, cfg) {
     startText,
     startDisabled,
     pauseDisabled: over,
-    speedDisabled: over,
+    // 暂停期间倍速同样不可切换：逻辑层 cycleSpeed 会拒绝，按钮也直接置灰，
+    // 与开波 / 升级 / 拆除的暂停处置保持一致（重开永远可用，不受暂停影响）。
+    speedDisabled: over || state.paused,
     banner,
     bannerClass: state.phase === "wave" ? "banner live" : "banner",
     nextWave,

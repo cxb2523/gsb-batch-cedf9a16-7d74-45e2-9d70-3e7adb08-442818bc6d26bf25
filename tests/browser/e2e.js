@@ -80,6 +80,39 @@
   document.getElementById("startBtn").click();
   await sleep(80);
   log("startBlockedWhilePaused", G.state.wave === waveBefore);
+
+  // 暂停期间切换倍速必须被拒：按钮置灰，点击与逻辑调用都改不动 speed
+  const speedBeforePause = G.state.speed;
+  const speedBtnEl = document.getElementById("speedBtn");
+  log("speedDisabledWhilePaused", speedBtnEl.disabled);
+  speedBtnEl.click();
+  await sleep(30);
+  log("speedBlockedWhilePaused", G.state.speed === speedBeforePause);
+
+  // 暂停期间升级 / 拆除必须被拒：点开 (5,0) 的旧塔，面板按钮应置灰，
+  // 直调 __game API 也返回失败且状态不变
+  await clickCell(5, 0);
+  await sleep(40);
+  log("inspectOpenWhilePaused", document.getElementById("inspect").classList.contains("active"));
+  const upBtnEl = document.getElementById("upBtn");
+  const sellBtnEl = document.getElementById("sellBtn");
+  log("upgradeBtnDisabledWhilePaused", upBtnEl ? upBtnEl.disabled : null);
+  log("sellBtnDisabledWhilePaused", sellBtnEl ? sellBtnEl.disabled : null);
+  const pausedTowerId = G.selectedTowerId;
+  const pausedTower = G.state.towers.find((t) => t.id === pausedTowerId);
+  const levelBeforePauseAction = pausedTower ? pausedTower.level : null;
+  const coinsBeforePauseAction = G.snapshot().coins;
+  const upRes = G.upgrade(pausedTowerId);
+  const sellRes = G.sell(pausedTowerId);
+  await sleep(30);
+  const pausedTowerAfter = G.state.towers.find((t) => t.id === pausedTowerId);
+  log(
+    "upgradeBlockedWhilePaused",
+    upRes.ok === false && pausedTowerAfter && pausedTowerAfter.level === levelBeforePauseAction
+      && G.snapshot().coins === coinsBeforePauseAction,
+  );
+  log("sellBlockedWhilePaused", sellRes.ok === false && G.snapshot().towers === 2);
+
   document.getElementById("pauseBtn").click();
   await sleep(120);
 
@@ -120,6 +153,28 @@
   log("restartWave", G.snapshot().wave);
   log("restartTowers", G.snapshot().towers);
   log("overlayHiddenAfterRestart", document.getElementById("overlay").hidden);
+
+  // 完整收尾：旧局队列 / 投射物 / 在场单位 / 特效全部清空，暂停与倍速归位
+  log("restartPending", G.state.pending.length);
+  log("restartProjectiles", G.state.projectiles.length);
+  log("restartEnemies", G.state.enemies.length);
+  log("restartParticles", G.state.particles.length);
+  log("restartFloats", G.state.floats.length);
+  log("restartPaused", G.state.paused);
+  log("restartSpeed", G.state.speed);
+  log("hoverClearedAfterRestart", G.hover === null);
+  log("inspectInactiveAfterRestart", !document.getElementById("inspect").classList.contains("active"));
+  log("inspectBodyReset", document.getElementById("inspectBody").querySelector("#upBtn") === null
+    && document.getElementById("inspectBody").querySelector("#sellBtn") === null);
+
+  // 关键回归：点击旧塔 (5,0) 的位置——新局那里是空草地，
+  // 绝不能因为选中 id / 面板缓存残留而打开旧塔的升级 / 拆除面板
+  await clickCell(5, 0);
+  await sleep(50);
+  log("inspectActiveAfterOldCellClick", document.getElementById("inspect").classList.contains("active"));
+  log("upBtnAfterOldCellClick", Boolean(document.getElementById("upBtn")));
+  log("sellBtnAfterOldCellClick", Boolean(document.getElementById("sellBtn")));
+  log("selectedTowerIdAfterOldCellClick", G.selectedTowerId);
 
   return { steps, errors };
 })()

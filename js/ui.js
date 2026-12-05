@@ -7,7 +7,7 @@ import {
 } from "./data.js";
 import {
   createGame, update, placeTower, upgradeTower, sellTower, startWave, togglePause,
-  cycleSpeed, upgradeCostOf, towerAt, snapshot, PHASE,
+  cycleSpeed, upgradeCostOf, towerAt, snapshot, restartGame, PHASE,
 } from "./game.js";
 import { statsAt, investedOf } from "./rules.js";
 import { buildBackground, drawScene, drawBody } from "./render.js";
@@ -124,6 +124,7 @@ function mount() {
     selectType,
     get selectedType() { return selectedType; },
     get selectedTowerId() { return selectedTowerId; },
+    get hover() { return hover; },
     setSelectedTower: (id) => { selectedTowerId = id; syncInspect(); },
     refresh: renderHud,
     get muted() { return Sfx.muted; },
@@ -457,13 +458,40 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 1600);
 }
 
+/**
+ * 重开 = 一次完整的对局收尾（不刷新页面）。
+ * 逻辑层由 restartGame 在同一个 state 上清空旧局全部集合并归位所有状态；
+ * 界面层这里必须把所有"派生自旧局"的缓存与选择一并失效：
+ *   - selectedTowerId / selectedType：旧塔 id 与塔卡选择；
+ *   - hover / hoverOk：上一局的悬停格（可能画着旧塔的虚影与射程圈）；
+ *   - inspectKey：检查面板 DOM 缓存 key，不清的话 syncInspect 会以为
+ *     面板仍是同一座塔的同一级而跳过重写，旧的 #upBtn/#sellBtn 闭包残留；
+ *   - overlayKey：结算面板缓存 key；
+ *   - hudPrev：HUD 差量写入缓存，不清会让新旧局同值字段被跳过、DOM 停在旧局；
+ *   - toast / hudAcc / lastTs：上一局的提示与帧节拍。
+ * 最后全量 renderHud()：缓存清空后所有字段都会强制写回新局初值，
+ * 检查面板重建为默认提示、结算面板隐藏。
+ */
 function restart() {
   const seed = Date.now() & 0xffff;
-  state = createGame(seed);
-  inspectKey = null;
-  overlayKey = null;
+  restartGame(state, seed);
+
   selectedTowerId = null;
   selectedType = null;
+  hover = null;
+  hoverOk = false;
+  inspectKey = null;
+  overlayKey = null;
+  hudAcc = 0;
+  lastTs = 0;
+  for (const key of Object.keys(hudPrev)) delete hudPrev[key];
+
+  clearTimeout(toastTimer);
+  toastTimer = 0;
+  const toastEl = $("toast");
+  toastEl.classList.remove("show");
+  toastEl.textContent = "";
+
   syncShop();
   $("overlay").hidden = true;
   renderHud();
