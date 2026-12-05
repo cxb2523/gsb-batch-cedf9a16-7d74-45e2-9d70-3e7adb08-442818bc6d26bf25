@@ -821,6 +821,7 @@ async function q5playPreSetup(q) {
 		async _setP5Img(val) {
 			// for p5 v2 compatibility
 			let img = await $.loadImage(val);
+			if (this._deleted) return;
 			this._img = this._extendImage(img);
 			this._hasImagery = true;
 			this._makeAutoMesh?.();
@@ -1723,6 +1724,9 @@ async function q5playPreSetup(q) {
 		}
 
 		_makeAutoMesh() {
+			// an animation/image that finishes loading after the sprite was
+			// deleted must never re-attach colliders or sensors to it
+			if (this._deleted) return;
 			if (this._autoMeshReady && this._meshGroup) this.makeMesh(this._meshCoverage);
 		}
 
@@ -3799,18 +3803,131 @@ async function q5playPreSetup(q) {
 
 			this.joints.deleteAll();
 
+			// snapshot group membership: group.remove() empties this.groups, but
+			// the contact cleanup still needs to know which groups were involved
+			const formerGroups = this.groups.slice();
+
+			// leave the groups first, while the contact ledgers still hold this
+			// sprite's records: the group splice logic uses them to transition
+			// group-level contacts to their "ended" state instead of leaving
+			// counters that keep advancing
+			for (let g of formerGroups) {
+				g.remove(this);
+			}
+
+			// remove this sprite's contact state from every sprite/group it was
+			// in contact with, so deleted sprites can't keep triggering hits or
+			// accumulating overlap/collision frame counts
+			this._clearContactState(formerGroups);
+
 			for (const shape of this._shapes ?? []) {
-				delete shapeDict[shape.id.index1];
+				if (shape.id) delete shapeDict[shape.id.index1];
 				shape.dispose();
 			}
 			this._chain?.dispose();
 
 			if (this.bdID != undefined) b2DestroyBody(this.bdID);
 
-			// when deleted from the world also remove all the sprite
-			// from all its groups
-			for (let g of this.groups) {
-				g.remove(this);
+			// drop every reference to the disposed shapes/sensors so they can't
+			// participate in overlap detection or linger into the next frame
+			this._shapes.length = 0;
+			this.colliders.length = 0;
+			this.sensors.length = 0;
+			this._hasSensors = false;
+			this._areContactEventsEnabled = false;
+			this._arePreSolveEventsEnabled = false;
+			this._meshCall = null;
+		}
+
+		// purges every contact record involving this sprite.
+		// Runs after group.remove(), which first transitions group-level
+		// contacts through their normal "ended" state for surviving members.
+		// What remains to clean up here is:
+		// - the reverse sprite-to-sprite entries other sprites hold keyed to it
+		// - stale entries keyed to its uid in every group ledger
+		// - orphaned group references: a surviving sprite's entry for one of this
+		//   sprite's groups, once no remaining group member still tracks contact
+		//   (leaving it would block the next contact's begin-event initialization)
+		// - collide/overlap callback registrations
+		// - pending collision-end bookkeeping waiting for the next step
+		_clearContactState(formerGroups = this.groups) {
+			const uid = this._uid;
+			const q = $.q5play;
+			const myGroupUids = new Set(formerGroups.map((g) => g._uid));
+
+			for (const eventType of ['_collisions', '_overlappers']) {
+				// reverse entries on the other sprites this one was tracking
+				for (const k in this[eventType]) {
+					if (k < 1000) continue;
+					const other = q.sprites[k];
+					if (other) delete other[eventType][uid];
+				}
+
+				// stale mirrors of the deleted sprite in every group ledger
+				for (const grp of Object.values(q.groups)) {
+					delete grp[eventType][uid];
+				}
+
+				// drop orphaned reverse entries a group holds for a surviving
+				// sprite whose contact with the deleted sprite's groups has ended;
+				// a negative value left here would poison the next begin event
+				for (const grp of formerGroups) {
+					for (const otherUid in grp[eventType]) {
+						if (otherUid < 1000 || otherUid == uid) continue;
+						const other = q.sprites[otherUid];
+						if (!other || other._deleted) {
+							delete grp[eventType][otherUid];
+							continue;
+						}
+						let stillInContact = false;
+						for (const member of grp) {
+							if (member[eventType][otherUid] > 0) {
+								stillInContact = true;
+								break;
+							}
+						}
+						if (!stillInContact) delete grp[eventType][otherUid];
+					}
+				}
+
+				// drop orphaned group references held by surviving sprites
+				for (const other of Object.values(q.sprites)) {
+					if (other === this || other._deleted) continue;
+					for (const groupUid of myGroupUids) {
+						if (!(groupUid in other[eventType])) continue;
+						let stillInContact = false;
+						const grp = q.groups[groupUid];
+						for (const member of grp ?? []) {
+							if (member[eventType][other._uid] > 0) {
+								stillInContact = true;
+								break;
+							}
+						}
+						if (!stillInContact) delete other[eventType][groupUid];
+					}
+				}
+			}
+			this._collisions = {};
+			this._overlappers = {};
+			this._relation = {};
+
+			// remove collide/overlap callbacks registered for this sprite
+			for (const contactTypes of Object.values(eventTypes)) {
+				for (const contactType of contactTypes) {
+					const ledger = q[contactType];
+					delete ledger[uid];
+					for (const k in ledger) {
+						delete ledger[k][uid];
+					}
+				}
+			}
+
+			// drop collision ends that were deferred to the next physics step
+			const pending = $.world?._pendingCollisionEnds;
+			if (pending?.length) {
+				$.world._pendingCollisionEnds = pending.filter(
+					([shapeA, shapeB]) => shapeA?.sprite !== this && shapeB?.sprite !== this
+				);
 			}
 		}
 
@@ -3931,6 +4048,9 @@ async function q5playPreSetup(q) {
 
 		collides(target, callback) {
 			this._validateCollideParams(target, callback);
+			// a deleted sprite or target can never be in contact; return without
+			// enabling events, registering callbacks, or advancing any counters
+			if (this._deleted || target._deleted) return false;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 0);
 			return this._collisions[target._uid] == 1 || this._collisions[target._uid] <= -3;
@@ -3938,6 +4058,7 @@ async function q5playPreSetup(q) {
 
 		colliding(target, callback) {
 			this._validateCollideParams(target, callback);
+			if (this._deleted || target._deleted) return 0;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 1);
 			let val = this._collisions[target._uid];
@@ -3947,6 +4068,7 @@ async function q5playPreSetup(q) {
 
 		collided(target, callback) {
 			this._validateCollideParams(target, callback);
+			if (this._deleted || target._deleted) return false;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 2);
 			return this._collisions[target._uid] <= -1;
@@ -3995,6 +4117,9 @@ async function q5playPreSetup(q) {
 
 		overlaps(target, callback) {
 			this._validateOverlapParams(target, callback);
+			// deleted sprites/targets never overlap; don't create sensors,
+			// register callbacks, or advance the overlap frame counters
+			if (this._deleted || target._deleted) return false;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 0);
 			return this._overlappers[target._uid] == 1 || this._overlappers[target._uid] <= -3;
@@ -4002,6 +4127,7 @@ async function q5playPreSetup(q) {
 
 		overlapping(target, callback) {
 			this._validateOverlapParams(target, callback);
+			if (this._deleted || target._deleted) return 0;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 1);
 			let val = this._overlappers[target._uid];
@@ -4011,12 +4137,17 @@ async function q5playPreSetup(q) {
 
 		overlapped(target, callback) {
 			this._validateOverlapParams(target, callback);
+			if (this._deleted || target._deleted) return false;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 2);
 			return this._overlappers[target._uid] <= -1;
 		}
 
 		addDefaultSensors() {
+			if (this._deleted) {
+				error("Can't add sensors to a sprite that was deleted.");
+				return;
+			}
 			if (this.colliders.length == 0) {
 				this.addSensor(0, 0, 50, 50);
 				const sensor = this.sensors.at(-1);
@@ -5567,6 +5698,9 @@ async function q5playPreSetup(q) {
 
 		collides(target, callback) {
 			this._validateCollideParams(target, callback);
+			// a deleted group or target can never be in contact; return without
+			// enabling events, registering callbacks, or advancing any counters
+			if (this.deleted || target._deleted) return false;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 0);
 			return this._collisions[target._uid] == 1 || this._collisions[target._uid] <= -3;
@@ -5574,6 +5708,7 @@ async function q5playPreSetup(q) {
 
 		colliding(target, callback) {
 			this._validateCollideParams(target, callback);
+			if (this.deleted || target._deleted) return 0;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 1);
 			let val = this._collisions[target._uid];
@@ -5583,6 +5718,7 @@ async function q5playPreSetup(q) {
 
 		collided(target, callback) {
 			this._validateCollideParams(target, callback);
+			if (this.deleted || target._deleted) return false;
 			this._ensureCollide(target);
 			if (callback) this._setContactCB(target, callback, 0, 2);
 			return this._collisions[target._uid] <= -1;
@@ -5635,6 +5771,9 @@ async function q5playPreSetup(q) {
 
 		overlaps(target, callback) {
 			this._validateOverlapParams(target, callback);
+			// deleted groups/targets never overlap; don't create sensors,
+			// register callbacks, or advance the overlap frame counters
+			if (this.deleted || target._deleted) return false;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 0);
 			return this._overlappers[target._uid] == 1 || this._overlappers[target._uid] <= -3;
@@ -5642,6 +5781,7 @@ async function q5playPreSetup(q) {
 
 		overlapping(target, callback) {
 			this._validateOverlapParams(target, callback);
+			if (this.deleted || target._deleted) return 0;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 1);
 			let val = this._overlappers[target._uid];
@@ -5651,6 +5791,7 @@ async function q5playPreSetup(q) {
 
 		overlapped(target, callback) {
 			this._validateOverlapParams(target, callback);
+			if (this.deleted || target._deleted) return false;
 			this._ensureOverlap(target);
 			if (callback) this._setContactCB(target, callback, 1, 2);
 			return this._overlappers[target._uid] <= -1;
