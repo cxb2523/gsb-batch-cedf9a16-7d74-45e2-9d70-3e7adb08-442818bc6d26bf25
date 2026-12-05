@@ -1,0 +1,54 @@
+minimumReleaseAgeExclude:
+  - '@vue/language-core@3.3.7'
+  - electron@43.1.0
+  - vue-tsc@3.3.7
+  - '@yunlefun/sso@0.6.0'
+shellEmulator: true
+trustPolicy: no-downgrade
+trustPolicyExclude:
+  # Required by workbox-build@7.4.1; pnpm 11 flags this prerelease as a provenance downgrade.
+  - '@trickfilm400/rollup-plugin-off-main-thread@3.0.0-pre1'
+  # pnpm no-downgrade currently compares semver trust evidence across majors for this legacy transitive version.
+  - semver@6.3.1
+packages:
+  - apps/*
+  - docs
+  - examples/*
+  - packages/*
+  - site
+overrides:
+  '@vue/compiler-core': 3.5.39
+  '@vue/compiler-dom': 3.5.39
+  '@vue/compiler-sfc': 3.5.39
+  '@vue/compiler-ssr': 3.5.39
+  '@vue/reactivity': 3.5.39
+  '@vue/runtime-core': 3.5.39
+  '@vue/runtime-dom': 3.5.39
+  '@vue/server-renderer': 3.5.39
+  '@vue/shared': 3.5.39
+  typescript: 5.9.3
+  vue: 3.5.39
+catalog:
+  '@iconify-json/svg-spinners': ^1.2.4
+  '@shikijs/vitepress-twoslash': ^4.3.1
+  '@unocss/reset': ^66.7.5
+  '@vueuse/core': ^14.3.0
+  '@yunyoujun/docs': ^0.1.14
+  floating-vue: ^5.2.2
+  pinia: ^3.0.4
+  unocss: ^66.7.5
+  unplugin-vue-components: ^32.1.0
+  vite: ^7.3.6
+  vite-plugin-vue-devtools: ^8.1.5
+  vitepress: ^2.0.0-alpha.18
+  vitepress-plugin-group-icons: ^1.7.5
+  vue: ^3.5.39
+allowBuilds:
+  '@parcel/watcher': true
+  '@swc/core': true
+  core-js-pure: false
+  esbuild: true
+  # Optional native msgpack accelerator; the browser transport uses the audited JS fallback.
+  msgpackr-extract: false
+  simple-git-hooks: false
+  vue-demi: true

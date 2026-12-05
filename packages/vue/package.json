@@ -1,0 +1,45 @@
+{
+  "name": "@saier/vue",
+  "type": "module",
+  "version": "0.1.6-beta.1",
+  "description": "Vue components and composables for saier.",
+  "author": {
+    "name": "YunYouJun",
+    "email": "me@yunyoujun.cn"
+  },
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YunYouJun/saier.git",
+    "directory": "packages/vue"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.ts",
+      "import": "./index.ts"
+    },
+    "./components/*": "./components/*",
+    "./styles/*": "./styles/*",
+    "./composables/*": "./composables/*"
+  },
+  "files": [
+    "components",
+    "composables",
+    "index.ts",
+    "styles"
+  ],
+  "scripts": {
+    "publish:beta": "pnpm publish --access public --tag beta"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.0"
+  },
+  "dependencies": {
+    "@saier/core": "workspace:*",
+    "reka-ui": "^2.10.1",
+    "saier": "workspace:*"
+  },
+  "devDependencies": {
+    "@iconify-json/ph": "^1.2.2"
+  }
+}

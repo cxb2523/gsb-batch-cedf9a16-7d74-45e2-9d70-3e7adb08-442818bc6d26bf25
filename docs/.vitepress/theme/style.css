@@ -1,0 +1,160 @@
+/**
+ * Customize default theme styling by overriding CSS variables:
+ * https://github.com/vuejs/vitepress/blob/main/src/client/theme-default/styles/vars.css
+ *
+ * Saier's selected brush artwork shares the YunLeFun palette.
+ * Keep reading surfaces quiet and reserve the spectrum for brand areas.
+ */
+
+@import '../../../site/app/assets/brand.css';
+
+:root {
+  --vp-c-brand-1: var(--saier-palette-blue);
+  --vp-c-brand-2: #1d4ed8;
+  --vp-c-brand-3: #1e40af;
+  --vp-c-brand-soft: #eff6ff;
+  --vp-c-bg: #f8fafc;
+  --vp-c-bg-alt: #f1f5f9;
+  --vp-c-bg-elv: #fff;
+  --vp-c-text-1: #0f172a;
+  --vp-c-text-2: #475569;
+  --vp-c-text-3: #64748b;
+  --saier-docs-on-accent: #fff;
+
+  --vp-c-yellow-1: #854d0e;
+  --vp-c-yellow-2: #a16207;
+  --vp-c-yellow-3: var(--saier-palette-sun);
+  --vp-c-yellow-soft: #fef9c3;
+
+  --vp-c-red-1: #9a3412;
+  --vp-c-red-2: #c2410c;
+  --vp-c-red-3: var(--saier-palette-coral);
+  --vp-c-red-soft: #ffede6;
+}
+
+.dark {
+  --vp-c-brand-1: #60a5fa;
+  --vp-c-brand-2: #93c5fd;
+  --vp-c-brand-3: #3b82f6;
+  --vp-c-brand-soft: rgb(96 165 250 / 15%);
+  --vp-c-bg: #1b1b1f;
+  --vp-c-bg-alt: #18181b;
+  --vp-c-bg-elv: #202124;
+  --saier-docs-on-accent: #20242b;
+
+  --vp-c-yellow-1: #fde047;
+  --vp-c-yellow-2: var(--saier-palette-sun);
+  --vp-c-yellow-3: #a16207;
+  --vp-c-yellow-soft: #30290f;
+
+  --vp-c-red-1: #fda48c;
+  --vp-c-red-2: var(--saier-palette-coral);
+  --vp-c-red-3: #c2410c;
+  --vp-c-red-soft: #39231f;
+}
+
+:root {
+  --vp-c-default-1: var(--vp-c-gray-1);
+  --vp-c-default-2: var(--vp-c-gray-2);
+  --vp-c-default-3: var(--vp-c-gray-3);
+  --vp-c-default-soft: var(--vp-c-gray-soft);
+
+  --vp-c-tip-1: var(--vp-c-brand-1);
+  --vp-c-tip-2: var(--vp-c-brand-2);
+  --vp-c-tip-3: var(--vp-c-brand-3);
+  --vp-c-tip-soft: var(--vp-c-brand-soft);
+
+  --vp-c-warning-1: var(--vp-c-yellow-1);
+  --vp-c-warning-2: var(--vp-c-yellow-2);
+  --vp-c-warning-3: var(--vp-c-yellow-3);
+  --vp-c-warning-soft: var(--vp-c-yellow-soft);
+
+  --vp-c-danger-1: var(--vp-c-red-1);
+  --vp-c-danger-2: var(--vp-c-red-2);
+  --vp-c-danger-3: var(--vp-c-red-3);
+  --vp-c-danger-soft: var(--vp-c-red-soft);
+}
+
+.dark {
+  --vp-c-text-1: rgb(255 255 255 / 86%);
+  --vp-c-text-2: rgb(255 255 255 / 76%);
+  --vp-c-text-3: rgb(255 255 255 / 54%);
+}
+
+/**
+ * Component: Button
+ * -------------------------------------------------------------------------- */
+
+:root {
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: var(--saier-docs-on-accent);
+  --vp-button-brand-bg: var(--vp-c-brand-1);
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: var(--saier-docs-on-accent);
+  --vp-button-brand-hover-bg: var(--vp-c-brand-2);
+  --vp-button-brand-active-border: transparent;
+  --vp-button-brand-active-text: var(--saier-docs-on-accent);
+  --vp-button-brand-active-bg: var(--vp-c-brand-1);
+}
+
+/**
+ * Component: Home
+ * -------------------------------------------------------------------------- */
+
+:root {
+  --vp-home-hero-name-color: var(--vp-c-text-1);
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
+}
+
+.VPHomeHero .name,
+.VPNavBarTitle .title {
+  font-family: var(--saier-font-brand);
+}
+
+.VPHomeHero .image-src {
+  max-width: 240px;
+  max-height: 240px;
+}
+
+.VPHomeHero .image-src,
+.VPNavBarTitle .logo {
+  border-radius: 21.5%;
+}
+
+.VPHomeHero .name::after {
+  display: block;
+  width: 72px;
+  height: 5px;
+  margin-top: 14px;
+  margin-bottom: 8px;
+  border-radius: 3px;
+  background: var(--saier-brand-spectrum);
+  content: '';
+}
+
+@media (max-width: 959px) {
+  .VPHomeHero .name::after {
+    margin-inline: auto;
+  }
+}
+
+/**
+ * Component: Custom Block
+ * -------------------------------------------------------------------------- */
+
+:root {
+  --vp-custom-block-tip-border: transparent;
+  --vp-custom-block-tip-text: var(--vp-c-text-1);
+  --vp-custom-block-tip-bg: var(--vp-c-brand-soft);
+  --vp-custom-block-tip-code-bg: var(--vp-c-brand-soft);
+}
+
+/**
+ * Component: Algolia
+ * -------------------------------------------------------------------------- */
+
+.DocSearch {
+  --docsearch-primary-color: var(--vp-c-brand-1) !important;
+}

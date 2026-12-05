@@ -1,0 +1,10 @@
+{
+  "extends": "./site/.nuxt/tsconfig.json",
+  "compilerOptions": {
+    "types": [
+      "node",
+      "wicg-file-system-access"
+    ],
+    "allowImportingTsExtensions": true
+  }
+}

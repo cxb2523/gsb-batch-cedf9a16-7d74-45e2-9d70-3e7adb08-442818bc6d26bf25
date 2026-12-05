@@ -1,0 +1,48 @@
+{
+  "name": "saier",
+  "type": "module",
+  "version": "0.1.6-beta.1",
+  "color": "#E8402E",
+  "emoji": "🎨",
+  "author": {
+    "name": "YunYouJun",
+    "email": "me@yunyoujun.cn"
+  },
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YunYouJun/saier.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "main": "./dist/index.mjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "README.md",
+    "dist"
+  ],
+  "scripts": {
+    "build": "unbuild",
+    "dev": "unbuild --stub",
+    "prepublishOnly": "npm run build",
+    "publish:beta": "pnpm publish --access public --tag beta"
+  },
+  "dependencies": {
+    "@ctrl/tinycolor": "^4.2.0",
+    "@saier/core": "workspace:*",
+    "@saier/pixi": "workspace:*",
+    "consola": "^3.4.2",
+    "hotkeys-js": "^4.0.4",
+    "mitt": "^3.0.1",
+    "pixi.js": "^8.19.0"
+  },
+  "devDependencies": {
+    "unbuild": "^3.6.1"
+  }
+}
