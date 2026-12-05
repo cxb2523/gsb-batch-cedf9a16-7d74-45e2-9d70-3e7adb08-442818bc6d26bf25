@@ -479,6 +479,11 @@
           var adblocker = false;
           var gameStarted = false;
           var updatedScreenSize = false;
+          var lastReportedScreenSize = { width: 0, height: 0, ratio: 0 };
+          var screenSizeReportCount = 0;
+          var gamePauseState = "running";
+          var syncDebugLog = [];
+          var SYNC_DEBUG_LOG_LIMIT = 50;
           var startupTimeStr = "";
           var loadProgressFrac = 0;
           var fakeProgressPercentStart = 80 + Math.random() * 15;
@@ -608,13 +613,7 @@
               window.addEventListener("unload", function (event) {
                 Module.ccall("app_terminate_if_necessary", "v");
               });
-              document.addEventListener("visibilitychange", function () {
-                if (document.visibilityState === "visible") {
-                  Module.ccall("app_resume", "v");
-                } else {
-                  Module.ccall("app_pause", "v");
-                }
-              });
+              document.addEventListener("visibilitychange", syncGameVisibility);
               console.log("Confirming accept in app");
               try {
                 Module.ccall("user_accepted_and_clicked", "v");
@@ -734,6 +733,119 @@
             }
           }
 
+          function logSyncEvent(kind, details) {
+            let entry = { kind: kind, time: Math.round(performance.now()) };
+            if (details) {
+              for (let key in details) {
+                entry[key] = details[key];
+              }
+            }
+            syncDebugLog.push(entry);
+            if (syncDebugLog.length > SYNC_DEBUG_LOG_LIMIT) {
+              syncDebugLog.shift();
+            }
+            if (pokiDebug) {
+              console.log("[sync]", kind, details || "");
+            }
+          }
+
+          function canReportScreenSize() {
+            return postRunDone && gameStarted && requestedCanvas;
+          }
+
+          function reportScreenSize(reason) {
+            if (!canReportScreenSize()) {
+              logSyncEvent("size-report-skipped", { reason: reason });
+              return false;
+            }
+            let canvas = document.getElementById("canvas");
+            if (!canvas || !canvas.width || !canvas.height) {
+              logSyncEvent("size-report-skipped", {
+                reason: reason,
+                canvasReady: false,
+              });
+              return false;
+            }
+            let ratio = window.devicePixelRatio;
+            if (
+              canvas.width === lastReportedScreenSize.width &&
+              canvas.height === lastReportedScreenSize.height &&
+              ratio === lastReportedScreenSize.ratio
+            ) {
+              logSyncEvent("size-report-deduped", { reason: reason });
+              return false;
+            }
+            Module.ccall(
+              "update_screen_size",
+              "v",
+              ["number", "number", "number"],
+              [canvas.width, canvas.height, ratio],
+            );
+            lastReportedScreenSize = {
+              width: canvas.width,
+              height: canvas.height,
+              ratio: ratio,
+            };
+            updatedScreenSize = true;
+            screenSizeReportCount++;
+            logSyncEvent("size-reported", {
+              reason: reason,
+              width: canvas.width,
+              height: canvas.height,
+              ratio: ratio,
+              count: screenSizeReportCount,
+            });
+            return true;
+          }
+
+          function pauseGame() {
+            if (!postRunDone || !gameStarted) {
+              return;
+            }
+            if (gamePauseState === "paused") {
+              return;
+            }
+            gamePauseState = "paused";
+            Module.ccall("app_pause", "v");
+            logSyncEvent("game-paused");
+          }
+
+          function resumeGame() {
+            if (!postRunDone || !gameStarted) {
+              return;
+            }
+            if (gamePauseState === "running") {
+              return;
+            }
+            gamePauseState = "running";
+            Module.ccall("app_resume", "v");
+            logSyncEvent("game-resumed");
+          }
+
+          function syncGameVisibility() {
+            if (document.visibilityState === "visible") {
+              resizeCanvas(true);
+              resumeGame();
+            } else {
+              pauseGame();
+            }
+          }
+
+          window.driveMadSync = {
+            get lastReportedScreenSize() {
+              return lastReportedScreenSize;
+            },
+            get screenSizeReportCount() {
+              return screenSizeReportCount;
+            },
+            get gamePauseState() {
+              return gamePauseState;
+            },
+            get log() {
+              return syncDebugLog;
+            },
+          };
+
           function resizeCanvas(informC) {
             let iw = window.innerWidth;
             let ih = window.innerHeight;
@@ -756,14 +868,8 @@
                 e.style.borderRadius = "0px";
               }
             });
-            if (informC && gameStarted && requestedCanvas) {
-              Module.ccall(
-                "update_screen_size",
-                "v",
-                ["number", "number", "number"],
-                [canvas.width, canvas.height, window.devicePixelRatio],
-              );
-              updatedScreenSize = true;
+            if (informC) {
+              reportScreenSize("resizeCanvas");
             }
           }
 
@@ -789,19 +895,6 @@
                 document.onfullscreenchange = function () {
                   setTimeout(function () {
                     resizeCanvas(true);
-                    if (
-                      document.fullscreenElement &&
-                      gameStarted &&
-                      requestedCanvas
-                    ) {
-                      let canvas = document.getElementById("canvas");
-                      Module.ccall(
-                        "update_screen_size",
-                        "v",
-                        ["number", "number", "number"],
-                        [canvas.width, canvas.height, 1],
-                      );
-                    }
                   }, 500);
                 };
                 window.addEventListener(
