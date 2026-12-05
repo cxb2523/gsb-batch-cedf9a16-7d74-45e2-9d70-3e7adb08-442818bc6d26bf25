@@ -7,7 +7,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { seats, rows, state, rnd, PITCH, REC_PITCH } from './data.js';
+import { seats, rows, state, PITCH, REC_PITCH } from './data.js';
 
 // 3D cinema hall: room, seats, lighting, post-processing and the camera.
 
@@ -253,7 +253,7 @@ I.rArm.count = ri;
 
 const COL = {
   classic: new THREE.Color(0x2b2a2e), prime: new THREE.Color(0x353338), recliner: new THREE.Color(0x3a1d22),
-  sel: new THREE.Color(0x23905f), hov: new THREE.Color(0x8c8a95), taken: null,
+  sel: new THREE.Color(0x23905f), hov: new THREE.Color(0x8c8a95), taken: new THREE.Color(0x16161a),
 };
 function paintSeats() {
   const hoverSet = new Set((state.hoverGroup || []).map(s => s.id));
@@ -261,7 +261,9 @@ function paintSeats() {
   const c = new THREE.Color();
   seats.forEach(s => {
     c.copy(COL[s.cat]);
-    if (selSet.has(s.id)) c.copy(COL.sel);
+    // occupancy (the single source in data.js) wins over every interactive highlight
+    if (s.taken) c.copy(COL.taken);
+    else if (selSet.has(s.id)) c.copy(COL.sel);
     else if (hoverSet.has(s.id)) c.setRGB(1.3, 1.35, 1.3); // soft lift, reads clearly from the overview
     const parts = s.rec ? [I.rCush, I.rBack, I.rFoot] : [I.cushion, I.back, I.head];
     parts.forEach(m => m.setColorAt(s.k, c));
@@ -270,23 +272,40 @@ function paintSeats() {
 }
 paintSeats();
 
-/* ---------- audience silhouettes in sold seats ---------- */
-{
-  const torso = new RoundedBoxGeometry(0.42, 0.55, 0.26, 3, 0.12);
-  const headG = new THREE.SphereGeometry(0.11, 16, 12);
-  const pm = new THREE.MeshStandardMaterial({ color:0x0d0d10, roughness:0.85 });
-  const sold = seats.filter(s => s.taken && rnd() < 0.75);
-  const tI = inst(torso, pm, sold.length), hI = inst(headG, pm, sold.length);
-  sold.forEach((s, i) => {
-    const lean = (rnd() - 0.5) * 0.12, sh = 0.94 + rnd() * 0.14;
+/* ---------- audience silhouettes in sold seats ----------
+   Occupancy can change (showtime switch, booking confirmed), so the silhouettes are
+   rebuilt from the current `taken` flags. Two InstancedMeshes are allocated once at
+   full hall capacity and reused — rebuilds only overwrite matrices, never add objects. */
+const audTorso = new RoundedBoxGeometry(0.42, 0.55, 0.26, 3, 0.12);
+const audHeadG = new THREE.SphereGeometry(0.11, 16, 12);
+const audMat = new THREE.MeshStandardMaterial({ color:0x0d0d10, roughness:0.85 });
+const audienceT = new THREE.InstancedMesh(audTorso, audMat, seats.length);
+const audienceH = new THREE.InstancedMesh(audHeadG, audMat, seats.length);
+audienceT.count = 0; audienceH.count = 0;
+audienceT.frustumCulled = audienceH.frustumCulled = false; // matrices are rewritten in place
+audienceT.castShadow = audienceH.castShadow = true;
+audienceT.receiveShadow = audienceH.receiveShadow = true;
+scene.add(audienceT); scene.add(audienceH);
+// deterministic per-seat pseudo-random, independent of the booking RNG in data.js
+const arnd = i => { const x = Math.sin((i + 1) * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+function rebuildAudience() {
+  let i = 0;
+  seats.forEach(s => {
+    if (!s.taken || arnd(s.idx) >= 0.75) return;
+    const lean = (arnd(s.idx * 2.3 + 1) - 0.5) * 0.12, sh = 0.94 + arnd(s.idx * 3.7 + 2) * 0.14;
     const off = s.rec ? 0.05 : 0;
     base.compose(v3.set(s.x, s.y, s.z), q.setFromEuler(eul.set(0, s.yaw + lean, 0)), one);
     local.compose(v3.set(0, 0.84*sh + off, 0.12), q.setFromEuler(eul.set(0.1, 0, lean)), v3.clone().set(1, sh, 1));
-    out.multiplyMatrices(base, local); tI.setMatrixAt(i, out);
+    out.multiplyMatrices(base, local); audienceT.setMatrixAt(i, out);
     local.compose(v3.set(lean*0.4, 1.26*sh + off, 0.08), q.identity(), one);
-    out.multiplyMatrices(base, local); hI.setMatrixAt(i, out);
+    out.multiplyMatrices(base, local); audienceH.setMatrixAt(i, out);
+    i++;
   });
+  audienceT.count = audienceH.count = i; // shrinks drop the old tails; grows write over them
+  audienceT.instanceMatrix.needsUpdate = true;
+  audienceH.instanceMatrix.needsUpdate = true;
 }
+rebuildAudience();
 
 /* ---------- post-processing ---------- */
 // multisampled target: the composer bypasses the canvas' own antialiasing, so add MSAA here
@@ -455,4 +474,19 @@ export function renderFrame(now) {
 }
 
 export const getViewSeat = () => viewSeat;
-export { SCR, ROOM, screenCanvas, sctx, screenTex, screenLight, paintSeats, cam, setView, layoutOffset, viewStats, eyeOf };
+export { SCR, ROOM, screenCanvas, sctx, screenTex, screenLight, paintSeats, rebuildAudience, cam, setView, layoutOffset, viewStats, eyeOf };
+
+// Test-only inspection surface, mounted solely when the page is opened with ?seatTest=1.
+if (new URLSearchParams(location.search).get('seatTest')) {
+  window.__seatTest3D = {
+    THREE, scene, camera, get cam() { return cam; }, get viewSeat() { return viewSeat; },
+    audience: () => ({ torso: audienceT.count, head: audienceH.count }),
+    audienceMeshes: () => [audienceT, audienceH],
+    seatColor: s => {
+      const m = s.rec ? I.rCush : I.cushion;
+      if (!m.instanceColor) return null;
+      return '#' + new THREE.Color(m.instanceColor.getX(s.k), m.instanceColor.getY(s.k), m.instanceColor.getZ(s.k)).getHexString();
+    },
+    seatMeshCount: () => Object.values(I).length,
+  };
+}

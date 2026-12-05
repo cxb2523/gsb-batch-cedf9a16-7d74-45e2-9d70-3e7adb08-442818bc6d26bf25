@@ -1,5 +1,5 @@
 import { CATS, fmt, seats, rows, state, rnd, reseed, TIMES, groupLabel, findGroup, selSeats } from './data.js';
-import { paintSeats, setView, viewStats, cam, layoutOffset, getViewSeat } from './scene.js';
+import { paintSeats, rebuildAudience, setView, viewStats, cam, layoutOffset, getViewSeat } from './scene.js';
 
 // Seat grid, selection, preview strip, suggestions, mini-map and checkout.
 
@@ -10,17 +10,48 @@ $('times').onclick = e => { const b = e.target.closest('.time'); if (!b) return;
 function reshuffle() {
   reseed(7 + state.timeI * 7);
   seats.forEach(s => { const c = 1 - Math.min(1, Math.abs(s.x)/6); s.taken = rnd() < (0.1 + c*0.4 + (s.rec?0.15:0)); });
-  seats.forEach(s => delete s.best);
-  state.sel = []; state.hoverGroup = null; render(); setView(null);
+  // a new showtime is a fresh occupancy picture: nothing selected or cued can carry over
+  syncOccupancy(true);
+}
+
+// Clear every interaction whose target may have vanished (sold seats, new showtime, new count).
+function resetTransients() {
+  state.hoverGroup = null;
+  tip.style.opacity = 0;
+  clearTimeout(upsTimer);
+  upsDismissed = ''; upsShownKey = '';   // a pending "Switch to better seats?" must not outlive its seats
+  cuedKey = '';
+  stripSelKey = '';
+  $('bPrev').classList.remove('cue', 'sweep'); // drop the preview-button highlight for the old selection
+}
+
+// Single source of truth for occupancy changes (showtime switch, booking confirmed).
+// Re-derives every view from seats[].taken: prunes a selection that is now sold,
+// recomputes bestseller marks, rebuilds the 3D silhouettes/colors and retargets the camera.
+// Repeated calls only overwrite existing objects — no extra meshes or listeners.
+function syncOccupancy(forceClearSel = false) {
+  const stale = forceClearSel || selSeats().some(s => s.taken);
+  if (stale) {
+    state.sel = [];
+    resetTransients();
+  }
+  seats.forEach(s => delete s.best);          // bestseller marks follow the new occupancy
+  rebuildAudience();                          // audience silhouettes rebuilt from current sold seats
+  render();                                   // grid, strip, summary, upsell, 3D colors, preview cue
+  setView(state.sel.length ? selSeats() : null); // sold selection → smooth glide back to the overview
+  return stale;
 }
 
 // seat map
-// "Bestseller": free seats with the top view scores (centre of the sweet-spot rows)
+// "Bestseller": free seats with the top view scores (centre of the sweet-spot rows).
+// Only bookable seats can be bestsellers, so the data flag always matches occupancy and
+// the grid's `.best` class — recomputed after every showtime switch / booking.
 function markBest() {
   if (seats[0].best !== undefined) return;
-  const sc = seats.map(s => [s, viewStats([s]).score]);
-  const cut = sc.map(x => x[1]).sort((a,b) => b-a)[Math.floor(seats.length * 0.18)];
-  sc.forEach(([s, v]) => s.best = v >= cut);
+  const free = seats.filter(s => !s.taken);
+  const sc = free.map(s => [s, viewStats([s]).score]);
+  const cut = sc.map(x => x[1]).sort((a,b) => b-a)[Math.floor(free.length * 0.18)];
+  seats.forEach(s => { s.best = !s.taken && viewStats([s]).score >= cut; });
 }
 const XICON = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 2.5l5 5M7.5 2.5l-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
 let focusId = null;
@@ -224,6 +255,8 @@ document.addEventListener('click', e => {
   // try to keep the current selection by re-fitting the group
   const ss = selSeats();
   if (ss.length) { const g = findGroup(ss[0]); state.sel = g ? g.map(s => s.id) : []; if (!g) toast(`No ${state.tickets} seats together there — pick again or use Best available`); }
+  // the old suggestion/cue targets a group sized for the previous ticket count
+  resetTransients();
   render(); setView(state.sel.length ? selSeats() : null);
 });
 
@@ -288,6 +321,8 @@ for (const el of [$('map'), $('strip')]) {
 // mode switching
 function enterPreview() {
   state.mode = 'preview'; document.body.classList.add('preview');
+  // never aim the camera at seats that have since been sold
+  if (state.sel.length && selSeats().some(s => s.taken)) { state.sel = []; resetTransients(); }
   if (!state.sel.length) {
     // auto-pick the best available group for a delightful first look
     let best = null, bs = -1;
@@ -360,6 +395,23 @@ window.closeSheet = (done) => {
   $('sheet').classList.remove('on');
   if (done === true) { ss_markSold(); }
 };
-function ss_markSold() { selSeats().forEach(s => s.taken = true); state.sel = []; render(); setView(null); if (state.mode === 'preview') exitPreview(); }
+// Booking confirmed: the chosen seats join the sold set, then every view re-syncs from it.
+function ss_markSold() {
+  const wasPreview = state.mode === 'preview';
+  selSeats().forEach(s => { s.taken = true; });
+  syncOccupancy(true);
+  if (wasPreview) exitPreview();
+}
 $('bBook').onclick = openSheet; $('bBook2').onclick = openSheet;
 $('sheet').onclick = e => { if (e.target === $('sheet')) closeSheet(); };
+
+// Test-only inspection surface, mounted solely when the page is opened with ?seatTest=1.
+if (new URLSearchParams(location.search).get('seatTest')) {
+  window.__seatTest = {
+    get state() { return state; },
+    seats, rows, selSeats, findGroup, bestGroup,
+    syncOccupancy, resetTransients, rebuildAudience, render,
+    paintSeats, setView, viewStats,
+    get upsTimer() { return upsTimer; }, get upsShownKey() { return upsShownKey; },
+  };
+}
