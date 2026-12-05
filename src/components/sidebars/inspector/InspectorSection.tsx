@@ -11,17 +11,7 @@ import FormRow from '../../atoms/FormRow'
 import CopyButton from '../../atoms/CopyButton'
 import { cloneDeep, set } from 'lodash'
 import { Field } from '../../atoms/Field'
-
-const calculateWeight = (
-  width: number,
-  height: number,
-  scale: Scale,
-  sizeToWeightMultiplier: number | string,
-) => {
-  return (
-    ((width * Number(scale.x) * height * Number(scale.y)) / 10_000) * Number(sizeToWeightMultiplier)
-  )
-}
+import { calculateSpriteWeight } from '../../../model/SpriteWeight'
 
 const getDerivedValues = (
   id: string,
@@ -29,10 +19,9 @@ const getDerivedValues = (
   spriteData: SpriteData,
   spriteMeta: SpriteMeta,
 ) => {
-  console.log(id, value, spriteMeta.spriteWidth, spriteMeta.spriteHeight)
   switch (id) {
     case 'sizeToWeightMultiplier': {
-      const weight = calculateWeight(
+      const weight = calculateSpriteWeight(
         spriteMeta.spriteWidth,
         spriteMeta.spriteHeight,
         spriteData.scale,
@@ -42,7 +31,7 @@ const getDerivedValues = (
     }
     case 'useSizeForWeight': {
       if (value === false) return {}
-      const weight = calculateWeight(
+      const weight = calculateSpriteWeight(
         spriteMeta.spriteWidth,
         spriteMeta.spriteHeight,
         spriteData.scale,

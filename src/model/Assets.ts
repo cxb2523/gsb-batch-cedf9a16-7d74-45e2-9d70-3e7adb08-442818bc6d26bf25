@@ -44,17 +44,21 @@ export class Assets {
         switch (extension) {
           case '.png':
           case '.jpg':
+          case '.jpeg': {
             const data = await readFile(path)
             const buffer = Buffer.from(data)
 
+            const mimeType = extension === '.png' ? 'image/png' : 'image/jpeg'
+
             // noinspection TypeScriptValidateJSTypes (incorrect assertion, base64 is indeed required)
             const base64 = buffer.toString('base64')
-            const src = `data:image/png;base64,${base64}`
+            const src = `data:${mimeType};base64,${base64}`
 
             const relativePath = AssetPath.toRelative(scenePath, path)
 
             sprites.push(SpriteAsset.create(relativePath, src))
             continue
+          }
           case '.collider':
           case '.2dtf':
             continue

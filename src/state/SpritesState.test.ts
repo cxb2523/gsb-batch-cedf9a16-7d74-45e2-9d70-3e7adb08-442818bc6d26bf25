@@ -6,6 +6,7 @@ import { SpriteMeta } from '../model/SpriteMeta'
 import {
   addSpriteAction,
   allSpritesState,
+  copiedSpritesState,
   deleteSpritesAction,
   selectedSpriteIdsState,
   selectedSpritesState,
@@ -114,5 +115,43 @@ describe('deleteSpritesAction', () => {
     store.set(deleteSpritesAction, ['unknown'])
 
     expect(store.get(allSpritesState)).toEqual(sprites('a'))
+  })
+
+  it('removes deleted ids from the selection so the inspector never targets a gone sprite', () => {
+    const store = createStore()
+    store.set(allSpritesState, sprites('a', 'b', 'c'))
+    store.set(selectedSpriteIdsState, ['a', 'c'])
+
+    store.set(deleteSpritesAction, ['a'])
+
+    expect(store.get(selectedSpriteIdsState)).toEqual(['c'])
+    expect(store.get(selectedSpritesState).datas.map((data) => data.id)).toEqual(['c'])
+  })
+
+  it('cleans the copy cache of deleted sprites so paste cannot resurrect them', () => {
+    const store = createStore()
+    store.set(allSpritesState, sprites('a', 'b'))
+    store.set(copiedSpritesState, sprites('a', 'b'))
+
+    store.set(deleteSpritesAction, ['a'])
+
+    expect(store.get(copiedSpritesState)).toEqual(sprites('b'))
+
+    // Pasting the remaining cache entry still works and only contains b.
+    const copied = store.get(copiedSpritesState)
+    expect(copied.datas.map((data) => data.id)).toEqual(['b'])
+  })
+
+  it('clears selection and copy cache entirely when all selected sprites are deleted', () => {
+    const store = createStore()
+    store.set(allSpritesState, sprites('a', 'b'))
+    store.set(selectedSpriteIdsState, ['a', 'b'])
+    store.set(copiedSpritesState, sprites('a', 'b'))
+
+    store.set(deleteSpritesAction, ['a', 'b'])
+
+    expect(store.get(allSpritesState)).toEqual({ datas: [], metas: [] })
+    expect(store.get(selectedSpriteIdsState)).toEqual([])
+    expect(store.get(copiedSpritesState)).toEqual({ datas: [], metas: [] })
   })
 })

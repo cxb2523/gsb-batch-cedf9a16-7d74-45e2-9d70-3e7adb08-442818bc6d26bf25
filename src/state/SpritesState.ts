@@ -67,8 +67,21 @@ export const addSpriteAction = atom(
 )
 
 export const deleteSpritesAction = atom(null, (_get, set, ids: string[]) => {
+  const removedIds = new Set(ids)
+
   set(allSpritesState, (allSprites) => ({
-    datas: allSprites.datas.filter((data) => !ids.includes(data.id)),
-    metas: allSprites.metas.filter((meta) => !ids.includes(meta.id)),
+    datas: allSprites.datas.filter((data) => !removedIds.has(data.id)),
+    metas: allSprites.metas.filter((meta) => !removedIds.has(meta.id)),
+  }))
+
+  // Keep the selection in sync so the inspector and keyboard handlers never
+  // reference sprites that no longer exist.
+  set(selectedSpriteIdsState, (selectedIds) => selectedIds.filter((id) => !removedIds.has(id)))
+
+  // Prune the copy cache as well, otherwise a later paste would resurrect
+  // sprites that were deleted (or replaced).
+  set(copiedSpritesState, (copiedSprites) => ({
+    datas: copiedSprites.datas.filter((data) => !removedIds.has(data.id)),
+    metas: copiedSprites.metas.filter((meta) => !removedIds.has(meta.id)),
   }))
 })

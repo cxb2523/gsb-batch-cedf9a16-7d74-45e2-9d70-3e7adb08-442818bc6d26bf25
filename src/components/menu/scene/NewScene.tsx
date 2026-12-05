@@ -4,16 +4,17 @@ import Modal, { OpenModalButtonProps } from '../../atoms/modal/Modal'
 import { save } from '@tauri-apps/plugin-dialog'
 import { writeTextFile } from '@tauri-apps/plugin-fs'
 import { SCENE_FILE_TYPE_EXTENSION, SCENE_FILE_TYPE_NAME } from '../../../constants'
-import { Scene } from '../../../model/Scene'
 import { useSetAtom } from 'jotai'
 import { useNotification } from '../../../hooks/useNotification'
+import { Scene } from '../../../model/Scene'
 import { SceneMeta } from '../../../model/SceneMeta'
-import { isSceneLoadedState, sceneMetaState, sceneState } from '../../../state/SceneState'
+import {
+  isSceneLoadedState,
+  resetSceneEditorAction,
+  sceneMetaState,
+  sceneState,
+} from '../../../state/SceneState'
 import { Path } from '../../../model/Path'
-import { Assets } from '../../../model/Assets'
-import { assetsState } from '../../../state/AssetsState'
-import { allSpritesState } from '../../../state/SpritesState'
-import { Sprites } from '../../../model/Sprites'
 
 class Props {}
 
@@ -26,9 +27,8 @@ const NewSceneButton = (props: OpenModalButtonProps) => (
 const NewScene = ({}: Props): React.JSX.Element => {
   const setScene = useSetAtom(sceneState)
   const setSceneMeta = useSetAtom(sceneMetaState)
-  const setAssets = useSetAtom(assetsState)
-  const setSprites = useSetAtom(allSpritesState)
   const setHasLoadedScene = useSetAtom(isSceneLoadedState)
+  const resetEditor = useSetAtom(resetSceneEditorAction)
   const [isOpen, setIsOpen] = React.useState(false)
   const notify = useNotification()
 
@@ -52,11 +52,9 @@ const NewScene = ({}: Props): React.JSX.Element => {
       if (rawFilePath === null) return
       const filePath = Path.normalise(rawFilePath)
 
-      // Reset previous scene
-      setHasLoadedScene(false)
-      setScene(Scene.default())
-      setAssets(Assets.default())
-      setSprites(Sprites.default())
+      // Reset the previous scene completely (sprites, selection and copy
+      // cache included) before creating the new file.
+      resetEditor()
 
       // Create new scene
       const newScene = Scene.new()
@@ -98,7 +96,9 @@ const NewScene = ({}: Props): React.JSX.Element => {
         <strong>Note:</strong> all changes are saved automatically.
       </Paragraph>
 
-      <Button onClick={openCreateFileDialog}>Select File Location</Button>
+      <Button color={color} onClick={openCreateFileDialog}>
+        Select File Location
+      </Button>
     </Modal>
   )
 }

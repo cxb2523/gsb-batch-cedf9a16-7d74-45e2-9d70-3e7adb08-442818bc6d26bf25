@@ -29,16 +29,31 @@ export const CanvasSprite = ({ id, ...props }: Props) => {
   const { src, isDragging } = spriteMeta
 
   const [htmlImageElement] = useImage(src)
-  const { width, height } = htmlImageElement || { width: 0, height: 0 }
+  // Prefer the decoded element's intrinsic size, but fall back to the real
+  // dimensions that the scene load chain baked into the meta. This keeps the
+  // centering offset (and thus drag position) correct on the very first
+  // render, instead of using the 100x100 defaults or 0x0.
+  const width = htmlImageElement?.naturalWidth || htmlImageElement?.width || spriteMeta.spriteWidth
+  const height =
+    htmlImageElement?.naturalHeight || htmlImageElement?.height || spriteMeta.spriteHeight
 
   const scaleX = Number(scale.x)
   const scaleY = Number(scale.y)
 
-  // When image loads, get the width and height, needed for weight calculations
+  // When the image loads in the component, make sure the meta carries the real
+  // width and height, needed for weight calculations and for sprites created
+  // by drag-and-drop (which do not go through the scene load chain).
   useEffect(() => {
-    if (!width || !height) return
-    setSpriteMeta((meta) => ({ ...meta, spriteWidth: width, spriteHeight: height }))
-  }, [width, height, setSpriteMeta])
+    if (!htmlImageElement) return
+    const realWidth = htmlImageElement.naturalWidth || htmlImageElement.width
+    const realHeight = htmlImageElement.naturalHeight || htmlImageElement.height
+    if (!realWidth || !realHeight) return
+    setSpriteMeta((meta) =>
+      meta.spriteWidth === realWidth && meta.spriteHeight === realHeight
+        ? meta
+        : { ...meta, spriteWidth: realWidth, spriteHeight: realHeight },
+    )
+  }, [htmlImageElement, setSpriteMeta])
 
   const onDragStart = (_e: Konva.KonvaEventObject<DragEvent>) => {
     setSpriteMeta((meta) => ({ ...meta, isDragging: true }))
