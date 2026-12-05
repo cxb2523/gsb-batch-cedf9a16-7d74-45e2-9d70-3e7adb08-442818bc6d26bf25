@@ -6,6 +6,7 @@ export class Brush extends Mesh {
 	markUpdated(): void;
 	isDirty(): boolean;
 	prepareGeometry(): void;
+	invalidateGeometryCache(): void;
 	disposeCacheData(): void;
 
 }

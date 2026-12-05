@@ -140,10 +140,22 @@ export class Evaluator {
 			const targetGeometry = brush.geometry;
 			geometryBuilders[ i ].buildGeometry( targetGeometry, groups );
 
+			// The target geometry was rebuilt in place. Invalidate the brush's
+			// cached bounds tree, half-edge table and group indices (and the
+			// geometry hash that would otherwise short-circuit prepareGeometry)
+			// so the next operation that reuses this result brush classifies
+			// triangles against the new topology.
+			brush.invalidateGeometryCache();
+
 			// assign brush A's transform to the result so the geometry is in a stable position
 			a.matrixWorld.decompose( brush.position, brush.quaternion, brush.scale );
 			brush.updateMatrix();
 			brush.matrixWorld.copy( a.matrixWorld );
+
+			// The write-back just established the brush's current transform;
+			// sync the dirty baseline so hierarchy traversal does not treat the
+			// written matrix as a pending user transform change.
+			brush.markUpdated();
 
 			if ( useGroups ) {
 
@@ -217,11 +229,29 @@ export class Evaluator {
 
 			}
 
-			if ( didChange && ! brush.isOperationGroup ) {
+			if ( brush.isOperationGroup ) {
+
+				// Groups have no geometry of their own; their dirtiness (e.g. a
+				// transform) is propagated to the owning brush below.
+				return didChange || isDirty;
+
+			}
+
+			// Collect the operation brushes chained after this base brush. A leaf
+			// Operation has none, so it only reports its dirty state to its parent
+			// instead of starting an empty evaluation chain.
+			const operationChildren = [];
+			flatTraverse( brush, child => operationChildren.push( child ) );
+
+			// Re-run the chain when a descendant changed (the flag propagates up
+			// through OperationGroup nodes) or when this brush's own matrix /
+			// operation is dirty, but only for a brush that owns a chain.
+			if ( ( didChange || isDirty ) && operationChildren.length > 0 ) {
 
 				let result;
-				flatTraverse( brush, child => {
+				for ( let i = 0, l = operationChildren.length; i < l; i ++ ) {
 
+					const child = operationChildren[ i ];
 					if ( ! result ) {
 
 						result = this.evaluate( brush, child, child.operation );
@@ -232,17 +262,18 @@ export class Evaluator {
 
 					}
 
-				} );
+				}
 
+				// The final chain result is cached on the brush so an unchanged
+				// hierarchy can reuse it without re-evaluation; the cache
+				// invalidation inside evaluate keeps its geometry caches valid.
 				brush._cachedGeometry = result.geometry;
 				brush._cachedMaterials = result.material;
 				return true;
 
-			} else {
-
-				return didChange || isDirty;
-
 			}
+
+			return didChange || isDirty;
 
 		};
 

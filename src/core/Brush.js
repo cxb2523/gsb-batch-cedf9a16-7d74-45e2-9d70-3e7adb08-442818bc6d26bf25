@@ -58,7 +58,16 @@ export class Brush extends Mesh {
 		const hash = `${ geometry.uuid }_${ indexHash }_${ posHash }`;
 		if ( this._hash === hash ) {
 
-			return;
+			// The hash is only a fast path. The cached structures can be missing
+			// because disposeCacheData() was called or the geometry was rebuilt
+			// in place without the hash being advanced (the attribute uuid /
+			// version fields do not reliably change for every rebuild), so verify
+			// the caches actually exist before reusing them.
+			if ( geometry.boundsTree && geometry.halfEdges && geometry.groupIndices ) {
+
+				return;
+
+			}
 
 		}
 
@@ -115,12 +124,33 @@ export class Brush extends Mesh {
 
 	}
 
-	disposeCacheData() {
+	// Drops every cache derived from the current geometry (bounds tree, half
+	// edge table and per-triangle group indices) together with the hash used to
+	// skip preparation. Call this after the geometry has been rebuilt in place
+	// (for example by Evaluator after writing a result) so the next operation
+	// that uses this brush regenerates the caches from the new topology instead
+	// of reusing structures classified against the old geometry.
+	invalidateGeometryCache() {
+
+		this._hash = null;
+		this._boundsTree = null;
+		this._halfEdges = null;
+		this._groupIndices = null;
 
 		const { geometry } = this;
-		geometry.halfEdges = null;
-		geometry.boundsTree = null;
-		geometry.groupIndices = null;
+		if ( geometry ) {
+
+			geometry.boundsTree = null;
+			geometry.halfEdges = null;
+			geometry.groupIndices = null;
+
+		}
+
+	}
+
+	disposeCacheData() {
+
+		this.invalidateGeometryCache();
 
 	}
 

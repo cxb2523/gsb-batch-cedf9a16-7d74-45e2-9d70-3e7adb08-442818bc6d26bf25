@@ -355,10 +355,12 @@ export class GeometryBuilder {
 		// update the draw range
 		target.setDrawRange( 0, offset );
 
-		// remove the bounds tree if it exists because its now out of date
-		// TODO: can we have this dispose in the same way that a brush does?
-		// TODO: why are half edges and group indices not removed here?
+		// remove the caches derived from the previous topology because its now out of date.
+		// The Brush hash is reset by the caller (Evaluator) via invalidateGeometryCache so
+		// the next prepareGeometry() regenerates all of these from the rebuilt geometry.
 		target.boundsTree = null;
+		target.halfEdges = null;
+		target.groupIndices = null;
 		target.boundingBox = null;
 		target.boundingSphere = null;
 
