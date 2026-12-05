@@ -8,10 +8,18 @@
   var M = AF.M, v3 = M.v3, W = AF.W, A = AF.A, C = AF.C;
   var Save = {};
   var KEY = 'formicarium.deepcolony.v1';
+  //  v2: the surface world crosses the save too - creatures, corpses, the
+  //  sugar height field and the wet-soil volume. A v1 save is not
+  //  half-restored; it falls back to a fresh colony with a notice.
+  var VERSION = 2;
 
   Save.save = function (game) {
     try {
-      var d = { v: 1, t: Date.now(), opts: game.opts, sim: game.sim, farms: [], cols: [], ants: [], items: [], links: [] };
+      var d = {
+        v: VERSION, t: Date.now(), opts: game.opts, sim: game.sim,
+        farms: [], cols: [], ants: [], items: [], links: [],
+        creatures: [], corpses: [], wet: [], heap: null, heapFarm: -1
+      };
       var fi, i;
       for (fi = 0; fi < game.world.farms.length; fi++) {
         var f = game.world.farms[fi];
@@ -25,6 +33,9 @@
           fo.edges.push([f.nodes.indexOf(e.a), f.nodes.indexOf(e.b), e.radius, e.build]);
         }
         d.farms.push(fo);
+        //  the damp-soil volume rides with its farm, index for index
+        var wf = f.wet;
+        d.wet.push(wf && AF.Wet ? AF.Wet.serialize(wf) : null);
       }
       for (i = 0; i < game.world.links.length; i++) {
         var L = game.world.links[i];
@@ -63,8 +74,41 @@
       for (i = 0; i < game.items.length; i++) {
         var it = game.items[i];
         if (it.dead) continue;
+        //  Heap-published food markers are re-minted by publishHeapFood from
+        //  the restored height field; saving them would duplicate every blob.
+        if (it.heap) continue;
         d.items.push([it.type, it.visual, it.pos[0], it.pos[1], it.pos[2], it.amount,
-        game.world.farms.indexOf(it.farm), it.surface ? 1 : 0, it.rot, it.scale]);
+          game.world.farms.indexOf(it.farm), it.surface ? 1 : 0, it.rot, it.scale,
+          it.carcass ? it.carcass.key : 0, it.maxAmount || 0]);
+      }
+      //  surface (and any underground) animals, dead or alive
+      for (i = 0; i < game.predators.length; i++) {
+        var cr = game.predators[i];
+        d.creatures.push([
+          cr.key || 'spider',
+          cr.pos[0], cr.pos[1], cr.pos[2], cr.yaw || 0,
+          cr.hp, cr.life, cr.dead ? 1 : 0,
+          game.world.farms.indexOf(cr.farm), cr.curl || 0
+        ]);
+      }
+      //  ant bodies waiting for the undertakers
+      for (i = 0; i < game.corpses.length; i++) {
+        var cp = game.corpses[i];
+        if (cp.removed) continue;
+        d.corpses.push([
+          cp.pos[0], cp.pos[1], cp.pos[2], cp.yaw || 0,
+          game.world.farms.indexOf(cp.farm),
+          cp.node && cp.farm ? cp.farm.nodes.indexOf(cp.node) : -1,
+          cp.caste, game.colonies.indexOf(cp.colony),
+          cp.surface ? 1 : 0, Math.round((cp.age || 0) * 100) / 100,
+          cp.scale || 1, cp.taken ? 1 : 0
+        ]);
+      }
+      //  the sugar height field, and which farm it belongs to
+      if (AF.Heap && AF.Heap.serialize) {
+        var hbf = AF.Heap.boundFarm ? AF.Heap.boundFarm() : null;
+        d.heapFarm = hbf ? game.world.farms.indexOf(hbf) : -1;
+        d.heap = AF.Heap.serialize();
       }
       localStorage.setItem(KEY, JSON.stringify(d));
       game.ui.notify('Colony saved (day ' + game.sim.day + ')');
@@ -82,8 +126,16 @@
     var raw = localStorage.getItem(KEY);
     if (!raw) return false;
     var d;
-    try { d = JSON.parse(raw); } catch (e) { return false; }
+    try { d = JSON.parse(raw); } catch (e) { d = null; }
     try {
+      //  A save that predates the surface-world fields (or has lost them to
+      //  corruption) is NOT restored halfway: fall back to a playable fresh
+      //  colony and say so.
+      if (!d || d.v !== VERSION || !d.opts || !d.farms || !d.cols ||
+        !d.ants || !d.items || !d.links ||
+        !d.creatures || !d.corpses || !d.wet || d.heap === undefined) {
+        throw new Error('save is from an older build or is missing fields');
+      }
       game.newGame(d.opts);
       var world = game.world, i, k;
       // rebuild farms
@@ -172,13 +224,83 @@
       game.items.length = 0;
       for (i = 0; i < d.items.length; i++) {
         var id = d.items[i];
-        game.items.push({
+        var it2 = {
           type: id[0], visual: id[1], pos: v3.create(id[2], id[3], id[4]),
           amount: id[5], farm: world.farms[id[6]], surface: !!id[7],
           dead: false, claimed: 0, rot: id[8], scale: id[9], bob: 0
+        };
+        //  a carcass is drawn from its bestiary entry and shrinks against
+        //  maxAmount as it is stripped - both were lost before, and the
+        //  restored body rendered as an unbutcherable generic crumb
+        if (id[10] && AF.Game.BESTIARY && AF.Game.BESTIARY[id[10]]) {
+          it2.carcass = AF.Game.BESTIARY[id[10]];
+          it2.maxAmount = id[11] || it2.carcass.meat;
+          it2.yaw = id[8];
+        }
+        game.items.push(it2);
+      }
+      //  Everything below references the REBUILT farms, nodes and colonies,
+      //  so it runs after all of them exist. newGame already emptied
+      //  game.predators/game.corpses and reset the particle solver, so
+      //  nothing from the fresh-game init (or the previous run) is left in
+      //  the update loop to be double-simulated.
+      //
+      // creatures
+      game.predators.length = 0;
+      for (i = 0; i < d.creatures.length; i++) {
+        var cd = d.creatures[i];
+        var cf = world.farms[cd[8]];
+        if (!cf || !game.spawnCreature) continue;
+        var cr2 = game.spawnCreature(cd[0], cd[1], cd[3], cf, true);
+        if (!cr2) continue;
+        cr2.pos[0] = cd[1]; cr2.pos[1] = cd[2]; cr2.pos[2] = cd[3];
+        cr2.yaw = cd[4];
+        cr2.hp = cd[5]; cr2.life = cd[6];
+        cr2.dead = !!cd[7];
+        cr2.curl = cd[9] || 0;
+      }
+      // corpses
+      game.corpses.length = 0;
+      for (i = 0; i < d.corpses.length; i++) {
+        var pd = d.corpses[i];
+        var pf = world.farms[pd[4]];
+        var pcol = game.colonies[pd[7]] || game.colonies[0];
+        if (!pf || !pcol) continue;
+        game.corpses.push({
+          pos: v3.create(pd[0], pd[1], pd[2]), yaw: pd[3], farm: pf,
+          node: pd[5] >= 0 ? (pf.nodes[pd[5]] || null) : null,
+          caste: pd[6], colony: pcol,
+          surface: !!pd[8], age: pd[9] || 0, scale: pd[10] || 1,
+          taken: !!pd[11], removed: false, claimed: 0
         });
       }
+      //  The sugar heap is re-bound to the farm the save took it on and
+      //  rebuilt from the stored heights BEFORE the sim resumes, so the
+      //  first relaxation pass sees the saved field, not an empty one.
+      if (AF.Heap) {
+        var hf = world.farms[d.heapFarm >= 0 ? d.heapFarm : 0] ||
+          (game.player && game.player.farms[0]) || world.farms[0];
+        if (hf) {
+          AF.Heap.init(hf);
+          AF.Heap.ready = true;
+          if (d.heap && !AF.Heap.deserialize(d.heap)) {
+            throw new Error('saved heap does not fit this tank');
+          }
+        }
+      }
+      //  damp soil, farm for farm
+      if (AF.Wet) {
+        for (i = 0; i < d.wet.length && i < world.farms.length; i++) {
+          var wv = world.farms[i].wet;
+          if (!wv || !d.wet[i]) continue;
+          if (!AF.Wet.deserialize(wv, d.wet[i])) {
+            throw new Error('saved wet-soil field does not fit this tank');
+          }
+        }
+      }
       game.sim = d.sim;
+      //  Soil rebake comes last: the SDF, the heap's ground samples and the
+      //  floating-prop prune all see the final restored world.
       game.rebakeAll();
       game.selection = [];
       game.state = 'play';
@@ -188,7 +310,14 @@
       return true;
     } catch (err) {
       console.error('load failed', err);
-      if (game.ui) game.ui.notify('Save is corrupt or from an older build', true);
+      //  Whatever got rebuilt above is suspect. Start over so the player
+      //  lands in a clean, playable colony instead of a half-restored one.
+      try {
+        game.newGame(d && d.opts ? d.opts : (game.opts || { species: 'rufa' }));
+      } catch (e2) {
+        console.error('fallback newGame failed', e2);
+      }
+      if (game.ui) game.ui.notify('Save is corrupt or from an older build - started a fresh colony', true);
       return false;
     }
   };

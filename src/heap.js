@@ -112,6 +112,46 @@
 
   HP.total = function () { return total; };
   HP.isEmpty = function () { return total <= 1e-6; };
+  //  Which farm the field is bound to - save.js records the index so a load
+  //  can re-bind before handing the heights back.
+  HP.boundFarm = function () { return farm; };
+
+  // ---------------------------------------------------------------
+  //  save / restore
+  // ---------------------------------------------------------------
+  //  The whole field is two flat arrays of small floats. Rounded to 1e-4
+  //  they survive JSON at a sane size and the relaxation cannot tell the
+  //  difference - MIN_H is 0.008, two orders of magnitude coarser.
+  HP.serialize = function () {
+    if (!H) return null;
+    var Hs = new Array(H.length), Ws = new Array(W.length);
+    for (var k = 0; k < H.length; k++) {
+      Hs[k] = Math.round(H[k] * 1e4) / 1e4;
+      Ws[k] = Math.round(W[k] * 1e3) / 1e3;
+    }
+    return { gx: gx, gz: gz, total: total, H: Hs, W: Ws };
+  };
+
+  //  Must be called AFTER init(farm) for the farm the save was taken on:
+  //  the grid dimensions come from the farm, and a mismatch means the save
+  //  belongs to a different tank layout, not that the data is truncatable.
+  //  `total` is recomputed from the heights rather than trusted, so a
+  //  hand-edited save cannot desync the economy counter from the field.
+  HP.deserialize = function (d) {
+    if (!d || !H || !Array.isArray(d.H) || d.H.length !== H.length ||
+      !Array.isArray(d.W) || d.W.length !== W.length) return false;
+    var t = 0;
+    for (var k = 0; k < H.length; k++) {
+      var h = +d.H[k];
+      H[k] = h > 0 ? h : 0;
+      var w = +d.W[k];
+      W[k] = w > 0 ? (w < 1 ? w : 1) : 0;
+      t += H[k];
+    }
+    total = t * CELL * CELL;
+    dirty = true;
+    return true;
+  };
 
   // ---------------------------------------------------------------
   //  deposit

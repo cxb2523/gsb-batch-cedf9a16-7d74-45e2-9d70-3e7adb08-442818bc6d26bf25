@@ -185,6 +185,36 @@
     };
   };
 
+  //  The cross-module surface state a save must round-trip: creatures,
+  //  corpses, the sugar height field, the wet-soil volume and live grains.
+  H.probePersist = function () {
+    var AF = window.AF, G = AF.Game;
+    return {
+      state: G.state,
+      creatures: G.predators.map(function (c) {
+        return {
+          key: c.key || '?', dead: !!c.dead, hp: +(+c.hp).toFixed(2),
+          pos: [+c.pos[0].toFixed(3), +c.pos[1].toFixed(3), +c.pos[2].toFixed(3)]
+        };
+      }),
+      corpses: G.corpses.length,
+      corpsePos: G.corpses.map(function (c) {
+        return [+c.pos[0].toFixed(3), +c.pos[1].toFixed(3), +c.pos[2].toFixed(3)];
+      }),
+      items: G.items.length,
+      carcasses: G.items.filter(function (it) { return it.visual === 'carcass'; }).map(function (it) {
+        return { amount: +it.amount.toFixed(2), hasDef: !!it.carcass };
+      }),
+      heapTotal: AF.Heap && AF.Heap.total ? +AF.Heap.total().toFixed(5) : null,
+      heapReady: !!(AF.Heap && AF.Heap.ready),
+      grains: AF.PS && AF.PS.count ? AF.PS.count() : null,
+      wet: G.world.farms.map(function (f) {
+        var s = f.wet && AF.Wet ? AF.Wet.stats(f.wet) : null;
+        return s ? { cells: s.cells, peak: +s.peak.toFixed(4), total: +s.total.toFixed(3) } : null;
+      })
+    };
+  };
+
   H.stats = function () {
     var R = window.AF.R;
     return {

@@ -915,6 +915,58 @@
   };
 
   // ---------------------------------------------------------------
+  //  save / restore
+  // ---------------------------------------------------------------
+  //  108,000 floats do not belong in a JSON document, so the field crosses
+  //  the save as base64 of its quantised bytes - the same 1/255 quantum the
+  //  GPU texture already works in, so nothing the player can see is lost.
+  Wet.serialize = function (v) {
+    if (!v) return null;
+    var f = v.f, bytes = new Uint8Array(f.length);
+    for (var i = 0; i < f.length; i++) {
+      var w = f[i];
+      bytes[i] = w <= 0 ? 0 : (w >= 1 ? 255 : Math.round(w * 255));
+    }
+    var s = '';
+    for (var j = 0; j < bytes.length; j += 8192) {
+      s += String.fromCharCode.apply(null, bytes.subarray(j, j + 8192));
+    }
+    return btoa(s);
+  };
+
+  //  Refills the accumulator AND the texture mirror, then marks the whole
+  //  volume stale so the next upload pushes it all in one shot. The live
+  //  box is rebuilt from the data rather than saved, so a save taken on a
+  //  dry tank costs nothing to tick afterwards.
+  Wet.deserialize = function (v, str) {
+    if (!v || typeof str !== 'string') return false;
+    var s;
+    try { s = atob(str); } catch (e) { return false; }
+    var n = v.f.length;
+    if (s.length !== n) return false;
+    var f = v.f, u8 = v.u8;
+    var lo0 = v.gx, lo1 = v.gy, lo2 = v.gz, hi0 = -1, hi1 = -1, hi2 = -1;
+    var gx = v.gx, gxy = gx * v.gy;
+    for (var i = 0; i < n; i++) {
+      var b = s.charCodeAt(i);
+      f[i] = b / 255;
+      u8[i] = b;
+      if (!b) continue;
+      var ci = i % gx, cj = ((i / gx) | 0) % v.gy, ck = (i / gxy) | 0;
+      if (ci < lo0) lo0 = ci; if (ci > hi0) hi0 = ci;
+      if (cj < lo1) lo1 = cj; if (cj > hi1) hi1 = cj;
+      if (ck < lo2) lo2 = ck; if (ck > hi2) hi2 = ck;
+    }
+    v.lo[0] = lo0; v.lo[1] = lo1; v.lo[2] = lo2;
+    v.hi[0] = hi0; v.hi[1] = hi1; v.hi[2] = hi2;
+    if (hi0 >= 0) {
+      v.dlo[0] = 0; v.dlo[1] = 0; v.dlo[2] = 0;
+      v.dhi[0] = v.gx - 1; v.dhi[1] = v.gy - 1; v.dhi[2] = v.gz - 1;
+    }
+    return true;
+  };
+
+  // ---------------------------------------------------------------
   //  Soaking. Water lying against soil drains into it and is gone.
   //
   //  Only the layer actually touching the ground counts, so a deep pool

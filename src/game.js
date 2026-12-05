@@ -88,6 +88,12 @@
     this.grains = [];
     this.eventTimer = 30;
     this.predTimer = 90;
+    //  The particle solver and the sugar heap are module-level singletons,
+    //  so they outlive the game object that made them. Without this a fresh
+    //  tank inherits the last tank's puddles, stray grains and sugar cone -
+    //  and a load would restore its saved heap ON TOP of them.
+    if (AF.PS) AF.PS.reset();
+    if (AF.Heap) AF.Heap.ready = false;
 
     for (i = 0; i < this.world.farms.length; i++) {
       var f = this.world.farms[i];
