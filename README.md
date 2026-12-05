@@ -139,14 +139,20 @@ await rigger.init();
 #### `AutoRigger.rig(mesh: THREE.Mesh): Promise<THREE.SkinnedMesh>`
 Analyzes the input static mesh, predicts joint locations, constructs a skeleton, and calculates procedural skin weights. Returns an IK-ready `SkinnedMesh`.
 
+Each call opens an independent rig session. Calling `rig()` again on the same instance cancels the previous request: the older promise rejects with a `RigSessionCancelledError` (`code: 'AUTORIG_SESSION_CANCELLED'`) and its late worker response is discarded, so it can never overwrite the active skeleton. Results whose skinning buffers do not contain exactly 4 influences per requested vertex are rejected with `RigBufferSizeError` (`code: 'AUTORIG_BUFFER_SIZE_MISMATCH'`). The same rules apply to both the SharedArrayBuffer and Transferable paths.
+
 #### `AutoRigger.setIKTarget(target: IKTarget): void`
 Assigns a 3D target for a specific joint to pull towards.
 ```typescript
 rigger.setIKTarget({ joint: JointType.LeftHand, position: new THREE.Vector3(1, 2, 0), influence: 1.0 });
 ```
+Targets are scoped to the currently active skeleton. Switching to a new rig clears the previous skeleton's targets, so stale targets never pull bones of a different mesh. If no skeleton is active the call is a no-op.
 
 #### `AutoRigger.animate(): void`
-Solves the Inverse Kinematics chains for the current frame. Call this inside your requestAnimationFrame loop.
+Solves the Inverse Kinematics chains for the current frame. Call this inside your requestAnimationFrame loop. It is a safe no-op when no skeleton is active and skips targets whose joint is absent from the skeleton.
+
+#### `AutoRigger.dispose(): void`
+Terminates the worker, rejects every pending request with `RiggingDisposedError` (`code: 'AUTORIG_DISPOSED'`), and drops all IK targets and the active skeleton reference. Calling it repeatedly is a safe no-op.
 
 
 ## Framework Integration

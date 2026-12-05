@@ -286,11 +286,25 @@ self.onmessage = async (e: MessageEvent) => {
       if (mode === 'TRANSFERABLE') {
         (self as any).postMessage({
           type: 'RIG_DONE',
-          payload: { rig, indicesBuffer, weightsBuffer },
+          payload: {
+            rig,
+            indicesBuffer,
+            weightsBuffer,
+            indicesLength: skinIndices.length,
+            weightsLength: skinWeights.length
+          },
           msgId
         }, [indicesBuffer, weightsBuffer]);
       } else {
-        (self as any).postMessage({ type: 'RIG_DONE', payload: { rig }, msgId });
+        (self as any).postMessage({
+          type: 'RIG_DONE',
+          payload: {
+            rig,
+            indicesLength: skinIndices.length,
+            weightsLength: skinWeights.length
+          },
+          msgId
+        });
       }
     }
   } catch (err: any) {
