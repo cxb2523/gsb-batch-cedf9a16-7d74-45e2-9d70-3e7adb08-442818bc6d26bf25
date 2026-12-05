@@ -22,6 +22,8 @@
     "lint": "npm run lint -ws",
     "publint": "npm run publint -ws",
     "typecheck": "npm run typecheck -ws",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "format": "npm run format -ws",
     "format:check": "npm run format:check -ws",
     "pub": "npm run build && npm run publint && lerna publish",
@@ -36,8 +38,10 @@
     "@commitlint/config-conventional": "19.2.2",
     "commitlint": "19.2.2",
     "husky": "9.1.7",
+    "jsdom": "25.0.1",
     "lerna": "8.1.2",
     "npm-run-all": "4.1.5",
-    "syncpack": "12.3.0"
+    "syncpack": "12.3.0",
+    "vitest": "3.2.4"
   }
 }

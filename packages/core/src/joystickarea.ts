@@ -14,6 +14,8 @@ export type JoystickAreaProps = {
   onEnd?: (joystick: Joystick) => void
 }
 
+type TimerId = ReturnType<typeof setTimeout>
+
 export const mountJoystickArea = ({
   joystick,
   mode = 'follow',
@@ -28,8 +30,41 @@ export const mountJoystickArea = ({
     console.error('JoystickArea: an joystick object is required')
   }
 
-  let resetMovementTimeout: ReturnType<typeof setTimeout> | null = null
-  let endResetTimeout: ReturnType<typeof setTimeout> | null = null
+  // Every timer created by this mount is registered here so the cleanup
+  // returned to the framework wrapper can cancel ALL pending timers at once
+  // (movement zeroing, end reset, and any timer that was superseded).
+  const pendingTimers = new Set<TimerId>()
+
+  const scheduleTimer = (callback: () => void, delay: number): TimerId => {
+    const timerId = setTimeout(() => {
+      pendingTimers.delete(timerId)
+      callback()
+    }, delay) as TimerId
+    pendingTimers.add(timerId)
+    return timerId
+  }
+
+  const cancelTimer = (timerId: TimerId | null) => {
+    if (timerId === null) {
+      return
+    }
+    clearTimeout(timerId)
+    pendingTimers.delete(timerId)
+  }
+
+  let resetMovementTimeout: TimerId | null = null
+  let endResetTimeout: TimerId | null = null
+
+  // Identifier of the finger currently tracked by THIS area. It is cleared in
+  // touchend (before the 50ms reset runs) so a fast re-touch is accepted even
+  // while the previous touch's reset timer is still pending.
+  let activeTouchIdentifier: number | null = null
+
+  // Monotonic session token. It is bumped whenever a new touch is claimed.
+  // Timer callbacks capture the session they belong to and ignore themselves
+  // once a newer touch has taken over (or the area has been unmounted).
+  let touchSession = 0
+  let disposed = false
 
   const resetJoystick = () => {
     if (!joystick) {
@@ -58,9 +93,26 @@ export const mountJoystickArea = ({
 
     const touch = e.changedTouches.item(0)
 
-    if (!touch || !joystick || joystick.identifier != undefined) {
+    if (!touch || !joystick) {
       return
     }
+
+    // This area is already tracking a finger. Additional fingers must not
+    // steal the shared joystick from the active touch.
+    if (activeTouchIdentifier !== null) {
+      return
+    }
+
+    // A new touch takes over the shared Joystick immediately. Cancel every
+    // pending timer from the previous touch (the 70ms movement zeroing and
+    // the 50ms end reset) so neither can rewrite the new touch's state.
+    cancelTimer(resetMovementTimeout)
+    resetMovementTimeout = null
+    cancelTimer(endResetTimeout)
+    endResetTimeout = null
+
+    ++touchSession
+    activeTouchIdentifier = touch.identifier
 
     const target = e.target as HTMLElement
     const rect = target.getBoundingClientRect()
@@ -101,7 +153,7 @@ export const mountJoystickArea = ({
     for (let i = 0; i < e.changedTouches.length; i++) {
       const touch = e.changedTouches.item(i)
 
-      if (!touch || joystick.identifier !== touch.identifier) {
+      if (!touch || activeTouchIdentifier !== touch.identifier) {
         continue
       }
 
@@ -198,14 +250,18 @@ export const mountJoystickArea = ({
 
       onMove?.(joystick)
 
-      resetMovementTimeout && clearTimeout(resetMovementTimeout)
-      resetMovementTimeout = setTimeout(() => {
-        if (joystick && joystick.identifier !== undefined) {
-          joystick.movement.x = 0
-          joystick.movement.y = 0
-
-          onMove?.(joystick)
+      // The 70ms zeroing is re-armed on every move and scoped to the current
+      // touch session, so it can never reset a later touch's movement.
+      cancelTimer(resetMovementTimeout)
+      const session = touchSession
+      resetMovementTimeout = scheduleTimer(() => {
+        if (disposed || session !== touchSession || !joystick) {
+          return
         }
+        joystick.movement.x = 0
+        joystick.movement.y = 0
+
+        onMove?.(joystick)
       }, 70)
     }
   }
@@ -220,16 +276,25 @@ export const mountJoystickArea = ({
     for (let i = 0; i < e.changedTouches.length; i++) {
       const touch = e.changedTouches.item(i)
 
-      if (!touch || joystick.identifier !== touch.identifier) {
+      if (!touch || activeTouchIdentifier !== touch.identifier) {
         continue
       }
+
+      // The finger is up for this area; allow a subsequent touchstart to take
+      // over even before the 50ms reset timer fires.
+      activeTouchIdentifier = null
 
       joystick.movement.x = 0
       joystick.movement.y = 0
 
       onEnd?.(joystick)
 
-      endResetTimeout = setTimeout(() => {
+      cancelTimer(endResetTimeout)
+      const session = touchSession
+      endResetTimeout = scheduleTimer(() => {
+        if (disposed || session !== touchSession || !joystick) {
+          return
+        }
         resetJoystick()
         onEnd?.(joystick)
       }, 50)
@@ -244,8 +309,23 @@ export const mountJoystickArea = ({
   element.addEventListener('touchend', handleTouchEnd /*, { passive: false } */)
 
   return () => {
-    resetMovementTimeout && clearTimeout(resetMovementTimeout)
-    endResetTimeout && clearTimeout(endResetTimeout)
+    // Mark the mount as disposed first: any callback already queued (or a
+    // timer that slipped past clearTimeout) is a no-op and cannot invoke
+    // onMove/onEnd or mutate the shared Joystick.
+    disposed = true
+    touchSession += 1
+    activeTouchIdentifier = null
+
+    cancelTimer(resetMovementTimeout)
+    resetMovementTimeout = null
+    cancelTimer(endResetTimeout)
+    endResetTimeout = null
+
+    // Cancel every timer this area ever scheduled, including ones that were
+    // superseded but still tracked.
+    pendingTimers.forEach(timerId => clearTimeout(timerId))
+    pendingTimers.clear()
+
     element.removeEventListener('touchstart', handleTouchStart)
     element.removeEventListener('touchmove', handleTouchMove)
     element.removeEventListener('touchend', handleTouchEnd)

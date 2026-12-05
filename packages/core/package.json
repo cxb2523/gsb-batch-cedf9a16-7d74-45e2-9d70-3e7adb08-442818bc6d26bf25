@@ -36,6 +36,7 @@
     "build": "tsup",
     "lint": "eslint . --ext ts",
     "typecheck": "tsc",
+    "test": "vitest run",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "publint": "publint"
