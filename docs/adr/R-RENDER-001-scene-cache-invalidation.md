@@ -27,6 +27,12 @@ regenerate every element on a zoom. See `docs/rendering-scene-cache.md` for the 
   drives the *interactive* surface and, at most, `staticDirty` (a re-present, not a re-raster).
 - LOD mode transitions (motion fast-path, rough auto-disable) may selectively stale the cache **at the
   transition boundary only** (`onInteractionChange`), never per frame.
+- The **zoom-finish boundary** (`zooming → any other mode`) is one of those allowed boundaries: it
+  forces a `full` re-rasterize so the mid-gesture scaled-blit becomes crisp. It fires on the
+  transition event only — consecutive `zooming` events (gesture motion) keep reusing the cache. That
+  same event marks the interactive layer dirty so its chrome is repainted against the settled camera;
+  otherwise selection boxes / handles / dragged nodes sit one zoom behind the scene. See
+  `docs/rendering-scene-cache.md` §4 "The zoom-finish boundary".
 
 ## Rejected alternatives
 - **Invalidate the cache on `'camera'`** — simplest to reason about, but re-rasterizes the whole scene

@@ -62,6 +62,43 @@ Tiers 2.5 / 2.7 are gated on `mode === 'zooming'` (`:964`). So a zoom gesture is
 scaled-blits during the drag, then exactly one `full` re-render when it settles** (crisp), not N full
 repaints.
 
+### The zoom-finish boundary (`onInteractionChange`)
+
+The "settle" is NOT simply "any event whose mode happens to stale the cache". It is a dedicated
+boundary at the transition **out of** `zooming` (`prevMode === 'zooming' && mode !== 'zooming'`), handled
+at the top of `onInteractionChange` for **every** exit target — `idle`, `dragging`, `marqueeing`,
+`creating-shape`, `editing`, … — not just the handful that happened to set `cacheStale` in their own
+branch. On that single event the renderer:
+
+1. forces a `full` re-rasterize at the live camera (`staticDirty = cacheStale = true`) → crisp, and
+2. marks the interactive layer dirty in the same frame, so selection outlines, resize/rotate handles,
+   and the dragged node repaint against **that same camera**.
+
+Why it has to be one event and not two stories: the interactive chrome is drawn in world→screen space
+under the live camera. If the settle re-bakes the static scene while the chrome keeps the camera it was
+last painted at, the two diverge — visually, selection boxes / handles sit one zoom behind the nodes
+("zoom, then immediately drag a node" reads as misalignment). Doing both on the boundary event keeps
+the two surfaces on exactly one camera per frame.
+
+Why it stays a *boundary* check rather than a per-frame one: consecutive `zooming` events are the
+gesture's own motion and must keep hitting the cheap reuse path. Re-rasterizing on each of those
+(which is what a naive "stale the cache whenever mode is zooming" would do) is the exact lag tiers 2.5/2.7
+exist to avoid. Only the transition out pays the full render.
+
+If the reuse rect was out of bounds or the ratio too extreme, `paintStatic` already fell back to a
+`full` render during the gesture (tier 3) — the settle is then a no-op re-render at the settled camera,
+and the interactive layer is still re-based in the same frame.
+
+A drag that starts mid-zoom (`zooming → dragging` with no idle in between) is the same boundary and
+gets the same treatment: the interactive layer is painted against the live camera immediately, never
+under the previous frame's stretched state.
+
+Instrumentation: `getLastDrawPath()` reports the static tier (`'full'` after a settle) and
+`getLastInteractivePaint()` reports the camera + mode the chrome was last painted for — in a
+browser test the two must agree with `store.getCamera()` after a settle and after a mid-zoom
+drag start.
+
+
 ## 5. The cache math
 
 `scene-cache-math.ts` keeps the tier math pure (unit-testable, no canvas refs):

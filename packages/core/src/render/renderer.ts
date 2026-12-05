@@ -207,6 +207,15 @@ export type Renderer = {
    */
   getLastDrawPath(): StaticDrawPath
   /**
+   * Camera the interactive layer was last painted against, plus the mode that
+   * paint was for. Test instrumentation for the "chrome follows the camera"
+   * contract: after a zoom settles, or after a drag starts mid-zoom, the
+   * recorded camera must equal the live `store.getCamera()` — otherwise the
+   * selection boxes / handles / dragged node were drawn against a stale zoom
+   * and read as misaligned with the static scene.
+   */
+  getLastInteractivePaint(): { x: number; y: number; z: number; mode: InteractionState['mode'] }
+  /**
    * World rects the most recent eraser-preview patch cleared+repainted — one
    * per coalesced group of pending erasures, `[]` when not erasing. Test
    * instrumentation: lets browser tests assert scattered erasures stay
@@ -243,6 +252,20 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
   let overlaySet: ReadonlySet<NodeId> = new Set()
   let lastDrawn = 0
   let lastDrawPath: StaticDrawPath = 'idle'
+  // Camera the interactive surface was last painted against, plus the mode it
+  // painted for. Test instrumentation (see `getLastInteractivePaint`): the
+  // chrome is drawn in world→screen space, so letting this diverge from the
+  // live camera is exactly the misalignment this guard makes observable.
+  let interactiveCamX = Number.NaN
+  let interactiveCamY = Number.NaN
+  let interactiveCamZ = Number.NaN
+  let interactivePaintMode: InteractionState['mode'] = 'idle'
+  // Mode at the previous interaction event. Used to detect the zoom→non-zoom
+  // *boundary* itself: mid-gesture zoom steps keep reusing the scaled cache,
+  // but the first event that leaves `zooming` is a single settle transition
+  // that must re-rasterize the static scene at the live camera and repaint
+  // the interactive chrome against that same camera in the same frame.
+  let lastInteractionMode: InteractionState['mode'] = 'idle'
   // World rects the last eraser-preview patch actually cleared+repainted.
   // Test/debug instrumentation (see Renderer.getLastEraserPatchRects).
   let lastEraserPatchRects: WorldRect[] = []
@@ -1284,6 +1307,13 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
     const scale = camera.z * interactiveSurface.dpr
     const interaction = store.getInteractionState()
     const ctx = interactiveSurface.ctx
+    // Record the camera this paint is valid for (test instrumentation). The
+    // zoom-settle boundary relies on the interactive paint happening in the
+    // same frame as the static re-raster, so this surfaces any drift between
+    // the two surfaces' cameras.
+    const paintCamX = camera.x
+    const paintCamY = camera.y
+    const paintCamZ = camera.z
 
     // 1. Dragged / resizing nodes at their uncommitted positions.
     if (interaction.mode === 'dragging' || interaction.mode === 'resizing') {
@@ -1503,6 +1533,11 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
       ctx.stroke()
       ctx.restore()
     }
+    // Commit the painted camera + mode — see `getLastInteractivePaint`.
+    interactiveCamX = paintCamX
+    interactiveCamY = paintCamY
+    interactiveCamZ = paintCamZ
+    interactivePaintMode = interaction.mode
   }
 
   const mapDragPositions = (interaction: InteractionState): Map<NodeId, Node> => {
@@ -1593,6 +1628,44 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
   let eraserPreviewKey = ''
   const onInteractionChange = (state: InteractionState): void => {
     interactiveDirty = true
+    const prevMode = lastInteractionMode
+    lastInteractionMode = state.mode
+    // Eraser-preview bookkeeping runs before every branch (including the zoom
+    // settle early-return below) so the key never lags the state it tracks.
+    const nextEraserPreviewKey =
+      state.mode === 'erasing-ink' && state.draftEraser
+        ? state.draftEraser.erasedIds.join('\u0000')
+        : ''
+    const eraserPreviewChanged = nextEraserPreviewKey !== eraserPreviewKey
+    eraserPreviewKey = nextEraserPreviewKey
+    // THE zoom-finish boundary. A zoom gesture reuses the scaled cache every
+    // step (`paintStatic` tier 2.5/2.7, gated on `mode === 'zooming'`), so the
+    // static surface is a transiently-stretched bitmap at the old raster zoom.
+    // The single event that leaves `zooming` is where it must become crisp
+    // again — and that has to happen in the SAME frame the interactive layer
+    // is redrawn against the new camera, or the chrome lands one camera behind
+    // the scene (the "zoom then immediately drag a node" misalignment).
+    //
+    // This is deliberately a boundary check, not a per-frame one: consecutive
+    // `zooming` events (the gesture's own motion) must keep hitting the cheap
+    // reuse path, and only the transition out re-rasterizes. Handling it here,
+    // before the per-mode branches below, means it fires for *every* exit
+    // target (idle, dragging, marqueeing, creating-shape, editing, …) instead
+    // of only the handful that happened to stale the cache.
+    const zoomSettled = prevMode === 'zooming' && state.mode !== 'zooming'
+    if (zoomSettled) {
+      // Force a full re-rasterize at the live camera: this restores crispness
+      // AND re-bases the cache so the interactive paint below shares exactly
+      // one camera with the static scene. The reuse rect may also have been
+      // out of bounds / over-extreme, in which case paintStatic already fell
+      // back to a full render — this is then a no-op re-render at the settled
+      // camera, which the cascade below would have done anyway.
+      staticDirty = true
+      cacheStale = true
+      interactiveDirty = true
+      loop.requestFrame()
+      return
+    }
     // Mode transitions that affect what the static surface paints:
     //   - dragging/resizing toggle the excluded set
     //   - rotating/panning/zooming flip motion-LOD on for layered
@@ -1600,12 +1673,6 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
     // Any of these need a static repaint at the transition boundary
     // so the LOD changes (motion fast-path, rough auto-disable, text
     // bitmap downscale) take effect on the very next frame.
-    const nextEraserPreviewKey =
-      state.mode === 'erasing-ink' && state.draftEraser
-        ? state.draftEraser.erasedIds.join('\u0000')
-        : ''
-    const eraserPreviewChanged = nextEraserPreviewKey !== eraserPreviewKey
-    eraserPreviewKey = nextEraserPreviewKey
     if (
       state.mode === 'dragging' ||
       state.mode === 'resizing' ||
@@ -1700,6 +1767,12 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
     stats: () => loop.stats(),
     lastDrawCount: () => lastDrawn,
     getLastDrawPath: () => lastDrawPath,
+    getLastInteractivePaint: () => ({
+      x: interactiveCamX,
+      y: interactiveCamY,
+      z: interactiveCamZ,
+      mode: interactivePaintMode,
+    }),
     getLastEraserPatchRects: () => [...lastEraserPatchRects],
     getOverlaySet: () => [...overlaySet],
     getAssetCache: () => assetCache,
