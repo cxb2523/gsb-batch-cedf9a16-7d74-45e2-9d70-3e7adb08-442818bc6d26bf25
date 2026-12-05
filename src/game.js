@@ -210,6 +210,7 @@ function eliminate(x, by, gaveUp) {
   for (const k of [...G.allies]) if (Math.floor(k / NC) === x || k % NC === x) G.allies.delete(k);
   for (const k of [...G.truces.keys()]) if (Math.floor(k / NC) === x || k % NC === x) G.truces.delete(k);
   G.orders = G.orders.filter(o => o.c !== x);
+  if (x === G.player) G.marches = [];   // a fallen nation has no marches left to continue
   note(gaveUp ? `<b>${cname(x)}</b> capitulated to <b>${cname(by)}</b>.` : `<b>${cname(x)}</b> has been conquered by <b>${cname(by)}</b>.`, x === G.player ? 'war' : (by === G.player ? 'good' : ''));
 }
 const DP_MAX = 5;   // diplomacy points: a slow resource, spent on improving relations
@@ -398,16 +399,31 @@ function startMarch(from, dest, n, path, free) {
   if (path.length > 2) { const id = G.mid++; ord.m = id; G.marches.push({ id, at: from, next: path[1], dest, n, path, sent: true }); }
   G.orders.push(ord);
 }
+function cancelMarch(id) {   // cancelling a march also removes its pending order(s); spent action points are never returned
+  const m = G.marches.find(x => x.id === id);
+  dropMarch(id);
+  if (m) note(`The march to <b>${esc(P[m.dest].name)}</b> was cancelled. Its order is withdrawn; the action point spent on it is not refunded.`, 'me');
+}
+function dropMarch(id) {   // remove a march and every order still driving it, keeping the two lists in lockstep
+  G.marches = G.marches.filter(x => x.id !== id);
+  G.orders = G.orders.filter(o => o.m !== id);
+}
 function updateMarches() {
   const pl = G.player, keep = [];
   if (pl >= 0 && G.alive[pl]) for (const m of G.marches) {
-    if (!m.sent) { keep.push(m); continue; }
-    if (G.owner[m.next] === pl) {
-      m.at = m.next; m.n = Math.min(m.n, G.army[m.at]);
-      if (m.n <= 0) continue;
-      if (m.at === m.dest) { note(`Your army of ${fmt(m.n)} reached <b>${esc(P[m.dest].name)}</b>.`, 'me'); continue; }
-      keep.push(m);
-    } else note(`The march to <b>${esc(P[m.dest].name)}</b> was stopped at ${esc(P[m.next].name)}.`, 'war');
+    if (!m.sent) { keep.push(m); continue; }   // its order has not been resolved yet: leave it alone (this also makes a second call in the same turn a no-op)
+    m.sent = false;   // exactly one province per resolved round; the enemy phase must never advance or shrink it a second time
+    if (G.owner[m.next] !== pl) {
+      note(`The march to <b>${esc(P[m.dest].name)}</b> was stopped at <b>${esc(P[m.next].name)}</b>: the province was no longer under your flag. The march ends.`, 'war');
+      dropMarch(m.id);
+      continue;
+    }
+    m.at = m.next;
+    m.n = Math.min(m.n, G.army[m.at]);
+    if (m.n <= 0) { note(`The march to <b>${esc(P[m.dest].name)}</b> was disbanded at <b>${esc(P[m.at].name)}</b>: none of its soldiers remain. The march ends.`, 'war'); dropMarch(m.id); continue; }
+    if (m.at === m.dest) { note(`Your army of ${fmt(m.n)} reached <b>${esc(P[m.dest].name)}</b>.`, 'me'); dropMarch(m.id); continue; }
+    m.path = m.path.slice(1); m.next = m.path[1];
+    keep.push(m);
   }
   G.marches = keep;
 }
@@ -415,10 +431,11 @@ function planMarches() {
   const pl = G.player, keep = [];
   if (pl >= 0 && G.alive[pl] && !G.over) for (const m of G.marches) {
     m.sent = false;
-    if (G.owner[m.at] !== pl) continue;
+    if (m.at === m.dest) { note(`Your army of ${fmt(m.n)} has reached <b>${esc(P[m.dest].name)}</b>. The march is complete.`, 'me'); dropMarch(m.id); continue; }
+    if (G.owner[m.at] !== pl) { note(`The route to <b>${esc(P[m.dest].name)}</b> was cut at <b>${esc(P[m.at].name)}</b>, which you no longer hold. The march was called off.`, 'war'); dropMarch(m.id); continue; }
     const path = pathTo(m.at, m.dest, pl), n = Math.min(m.n, availAt(m.at));
-    if (!path) { note(`No route is left to <b>${esc(P[m.dest].name)}</b>. The march was called off.`, 'war'); continue; }
-    if (n <= 0) continue;
+    if (!path) { note(`No route is left to <b>${esc(P[m.dest].name)}</b>. The march was called off.`, 'war'); dropMarch(m.id); continue; }
+    if (n <= 0) { note(`The march to <b>${esc(P[m.dest].name)}</b> was disbanded at <b>${esc(P[m.at].name)}</b>: no soldiers were left to continue it.`, 'war'); dropMarch(m.id); continue; }
     m.path = path; m.next = path[1]; m.n = n; m.sent = true;
     G.orders.push({ c: pl, from: m.at, to: m.next, n, m: m.id, free: true }); keep.push(m);
   }
@@ -678,6 +695,23 @@ function restore(s, slot) {
     owner: Int16Array.from(s.owner), army: Int32Array.from(s.army), fleet: s.fleet ? Int16Array.from(s.fleet) : new Int16Array(NP), pendF: s.pendF ? Int16Array.from(s.pendF) : new Int16Array(NP), dev: Uint8Array.from(s.dev), devT: s.devT ? Uint8Array.from(s.devT) : new Uint8Array(NP), stab: Uint8Array.from(s.stab),
     pop: Float32Array.from(s.pop), pend: Int32Array.from(s.pend), recd: Int32Array.from(s.recd), gold: Float64Array.from(s.gold), alive: Uint8Array.from(s.alive), cap: Int16Array.from(s.cap),
     aggr: Float32Array.from(s.aggr), prov0: Int16Array.from(s.prov0), rel: Int8Array.from(s.rel), wars: new Map(s.wars), allies: new Set(s.allies), truces: new Map(s.truces), orders: s.orders || [], log: s.log || [], marches: s.marches || [], mid: s.mid || 1, dp: s.dp != null ? s.dp : 1, phase: s.phase || 0, lostCap: s.lostCap ? Uint8Array.from(s.lostCap) : new Uint8Array(NC) };
+  // --- restore hygiene: marches and the orders that drive them must stay in lockstep, so a save can never duplicate an army or revive a cancelled command
+  const marchIds = new Set(G.marches.map(m => m.id));
+  G.orders = G.orders.filter(o => {
+    if (o.m != null && !marchIds.has(o.m)) return false;   // order belonging to a march that no longer exists: drop it, the troops stay in their province
+    if (o.from < 0 || o.from >= NP || o.to < 0 || o.to >= NP || o.c < 0 || o.c >= NC) return false;
+    if (!Number.isFinite(o.n) || o.n < 0) return false;
+    if (o.naval && (!Number.isFinite(o.ships) || o.ships <= 0)) return false;   // a naval raid may carry 0 soldiers but must have ships
+    if (!o.naval && o.n <= 0) return false;
+    return true;
+  });
+  G.marches = G.marches.filter(m => {
+    if (!m || !Array.isArray(m.path) || m.path.length < 2 || m.path[0] !== m.at) return false;
+    const hasOrder = G.orders.some(o => o.m === m.id);
+    if (!hasOrder) m.sent = false;   // no pending order for this march yet: it must wait for planMarches instead of advancing on load
+    if (!m.path.includes(m.next)) { m.next = m.path[1] || m.at; }
+    return m.at >= 0 && m.at < NP && m.dest >= 0 && m.dest < NP && Number.isFinite(m.n) && m.n > 0;
+  });
   return true;
 }
 
@@ -1122,7 +1156,7 @@ function renderPanel() {
   if (G.marches.length && !G.over) {
     h += `<div class="sect"><h4>Marches under way (${G.marches.length})</h4><ul class="orders num">`;
     G.marches.forEach(q => { h += `<li><span>${fmt(q.n)} → ${esc(P[q.dest].name)} · ${Math.max(1, q.path.length - 1)} ${q.path.length - 1 > 1 ? 'turns' : 'turn'} left</span><button class="x" data-a="mdel" data-k="${q.id}" aria-label="Cancel march">×</button></li>`; });
-    h += `</ul></div>`;
+    h += `</ul><p class="hint">Each march advances one province per turn, in your move and again after the enemy answers. Cancelling a march withdraws its pending order and does not refund the action point.</p></div>`;
   }
   el.innerHTML = h; el.style.display = 'block';
   const nsh = $('nsh'), nmv = $('nmv');
@@ -1146,8 +1180,8 @@ $('panel').addEventListener('click', e => {
   else if (a === 'naval') { UI.pickNaval = i; UI.pickFrom = -1; UI.move = null; cv.classList.add('aim'); toast('Click a highlighted coast to sail to. Esc cancels.'); }
   else if (a === 'shok') { const n = +$('sh').value, c = n * SHIP_COST; if (G.gold[pl] < c || !spend(1)) return; G.gold[pl] -= c; G.fleet[i] += n; toast(`${n} ${n > 1 ? 'ships are' : 'ship is'} ready now.`); }
   else if (a === 'mvno') UI.move = null;
-  else if (a === 'del') { const q = G.orders[+b.dataset.k]; if (!q) return; if (q.m) G.marches = G.marches.filter(x => x.id !== q.m); G.orders.splice(+b.dataset.k, 1); if (!q.free) G.mp = Math.min(maxMP(pl), G.mp + 1); }
-  else if (a === 'mdel') { const id = +b.dataset.k; G.marches = G.marches.filter(x => x.id !== id); G.orders = G.orders.filter(x => x.m !== id); }
+  else if (a === 'del') { const k = +b.dataset.k, q = G.orders[k]; if (!q) return; if (q.m) { cancelMarch(q.m); toast('March cancelled. The action point spent on it is not refunded.'); } else { G.orders.splice(k, 1); if (!q.free) G.mp = Math.min(maxMP(pl), G.mp + 1); } }
+  else if (a === 'mdel') { const id = +b.dataset.k; if (G.marches.some(x => x.id === id)) { cancelMarch(id); toast('March cancelled. The action point spent on it is not refunded.'); } }
   else if (a === 'march') { UI.pickFrom = i; UI.move = null; cv.classList.add('aim'); toast('Click the destination province. Esc cancels.'); }
   else if (a === 'gather') { if (!spend(2)) return; const r = gatherAll(i); if (!r.cnt) { G.mp += 2; toast('No other free armies can reach this province.'); } else toast(`${r.cnt} ${r.cnt > 1 ? 'armies' : 'army'} (${fmt(r.men)} soldiers) set out for ${P[i].name}.`); }
   else if (a === 'rcok') { const n = +$('rc').value; if (n / 100 > G.gold[pl] + 1e-6) return; if (!spend(1)) return; G.gold[pl] -= n / 100; G.army[i] += n; G.recd[i] += n; G.pop[i] -= n / 1e6; toast(`${fmt(n)} recruits are ready now.`); }
@@ -1208,7 +1242,7 @@ function openMenu() {
     if (G.slot !== s && readSlot(s)) modal(`Replace Slot ${s + 1}?`, `<p>Slot ${s + 1} holds ${esc(slotText(s))}. Saving here replaces it, and the game will keep saving into Slot ${s + 1}.</p>`, [['Cancel', '', () => {}], ['Replace', 'brass', doSave]]);
     else doSave();
   }];
-  modal('Menu', `<p>The game saves itself in this browser at the start of every turn, into <b>Slot ${G.slot + 1}</b>. Slot 1: ${esc(slotText(0))}. Slot 2: ${esc(slotText(1))}. On the start screen, right-click a slot to reset or delete it.</p><p><b>Controls.</b> Click your province, then a highlighted neighbour, to move or attack. To send an army far away, right-click the destination or press March to a distant province: it walks there by the shortest route, one province per turn. Gather all armies here brings every army to one province. Ports can build ships: a ship carries 500 soldiers over the long dotted sea lanes, and a naval invasion sails with its fleet, fights any enemy fleet in the target port first, and then lands. The Realm button holds one-click orders for all provinces. Dashed lines are sea routes. Enter or Space ends the turn. Auto turns presses End turn three times a second until you press it again; it stops by itself when a dialog opens or the game ends. Esc clears the selection.</p><p><b>Rules.</b> Improving relations with a nation costs 1 diplomacy point. You earn a fraction of a point each turn (more with a bigger realm, up to 5 saved), and every friendly nation costs 0.2 a turn to keep. Each turn your moves resolve first, then the other nations answer. Recruiting happens at once, whoever's turn it is, and so does a step from a province next door into a front-line province of yours (one that borders a nation you are at war with); every other journey takes one province per turn. While you are at war a turn has two parts: End move carries out your attacks and marches into enemy land; then, while the enemy waits, you can still rearrange your armies and recruit; Enemy moves lets it answer and it meets whatever you have then. 100 soldiers cost 1 gold to recruit and 0.1 gold per turn to keep. Developing a province costs gold and adds up to +20% income, a little each turn over 10 turns; a province can develop only one level at a time. Captured provinces start at 40% stability and recover over time. Sea landings attack at −25%. In peace talks you can demand or offer provinces and gold, and the nation tells you at once whether it would accept. Rivals can make such demands of you and of each other. A nation that has lost its capital and most of its land capitulates to the conqueror.</p>`,
+  modal('Menu', `<p>The game saves itself in this browser at the start of every turn, into <b>Slot ${G.slot + 1}</b>. Slot 1: ${esc(slotText(0))}. Slot 2: ${esc(slotText(1))}. On the start screen, right-click a slot to reset or delete it.</p><p><b>Controls.</b> Click your province, then a highlighted neighbour, to move or attack. To send an army far away, right-click the destination or press March to a distant province: it walks there by the shortest route, one province per turn. Gather all armies here brings every army to one province. Ports can build ships: a ship carries 500 soldiers over the long dotted sea lanes, and a naval invasion sails with its fleet, fights any enemy fleet in the target port first, and then lands. The Realm button holds one-click orders for all provinces. Dashed lines are sea routes. Enter or Space ends the turn. Auto turns presses End turn three times a second until you press it again; it stops by itself when a dialog opens or the game ends. Esc clears the selection.</p><p><b>Rules.</b> Improving relations with a nation costs 1 diplomacy point. You earn a fraction of a point each turn (more with a bigger realm, up to 5 saved), and every friendly nation costs 0.2 a turn to keep. Each turn your moves resolve first, then the other nations answer. Recruiting happens at once, whoever's turn it is, and so does a step from a province next door into a front-line province of yours (one that borders a nation you are at war with); every other journey takes one province per turn. While you are at war a turn has two parts: End move carries out your attacks and marches into enemy land; then, while the enemy waits, you can still rearrange your armies and recruit; Enemy moves lets it answer and it meets whatever you have then. A march advances one province per turn, exactly once in each part of the turn, and never twice during the enemy phase; if its route is cut or its destination changes hands it stops and the event is logged. Cancelling a march withdraws its pending order without refunding the action point you spent on it. 100 soldiers cost 1 gold to recruit and 0.1 gold per turn to keep. Developing a province costs gold and adds up to +20% income, a little each turn over 10 turns; a province can develop only one level at a time. Captured provinces start at 40% stability and recover over time. Sea landings attack at −25%. In peace talks you can demand or offer provinces and gold, and the nation tells you at once whether it would accept. Rivals can make such demands of you and of each other. A nation that has lost its capital and most of its land capitulates to the conqueror.</p>`,
     [saveBtn(0), saveBtn(1), ['New game', '', () => modal('Start a new game?', '<p>You choose the save slot for the new game on the next screen. This game stays saved in its slot.</p>', [['Cancel', '', () => {}], ['New game', 'brass', toStart]])], ['Back to game', 'brass', () => {}]]);
 }
 $('btn-dip').onclick = openDiplomacy; $('btn-rank').onclick = openRankings; $('btn-menu').onclick = openMenu;
