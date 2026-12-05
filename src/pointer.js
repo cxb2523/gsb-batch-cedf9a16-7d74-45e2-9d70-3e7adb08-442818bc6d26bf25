@@ -32,16 +32,19 @@ function make(type, init) {
 }
 
 /// Creates the bridge. `emit(event)` delivers an event to the canvas, document and window and returns whether a listener
-/// called `preventDefault()`; `canvas` is the element pointer capture is released on when a contact ends.
+/// called `preventDefault()`; `canvas` is the element pointer capture is released on when a contact ends (unless the
+/// capture was taken on another element -- see `releasePointerCaptureFor`).
 export function createPointerBridge(emit, canvas) {
   let primaryTouch = null;
   let mouseInside = false;
   let mouseButtons = 0;
 
   const releaseCapture = (pointerId) => {
-    if (canvas && typeof canvas.hasPointerCapture === "function" && canvas.hasPointerCapture(pointerId)) {
-      canvas.releasePointerCapture(pointerId);
-    }
+    // A contact's capture may have been taken on the canvas OR on another
+    // element the engine handed the pointer to (a DOM node, a second canvas).
+    // Release the actual holder so its per-element Set and the shared ownership
+    // registry both drop the id and `lostpointercapture` fires on that element.
+    releasePointerCaptureFor(pointerId, canvas);
   };
 
   const touchInit = (t, pointerId, isPrimary, extra) => ({
@@ -128,15 +131,51 @@ function stamp(event, timeStamp) {
 // Pointer capture: `setPointerCapture(id)` makes an element the target of a pointer's events until it is released. Every
 // event of this app already goes to its one canvas, so capture is bookkeeping -- but engines call it and expect
 // `hasPointerCapture` to agree and `gotpointercapture` / `lostpointercapture` to fire.
+//
+// `_pointerCaptures` is the per-element Set the spec's `hasPointerCapture` reads. `_captureOwners` is the cross-element
+// index of which element currently holds each pointer id: the touch end/cancel path must release a capture even when the
+// engine took it on an element other than the canvas the bridge routes through, and the capture Sets must never retain a
+// pointer id after its contact ends or is cancelled. Both maps are module-private bookkeeping; they are not published on
+// any page-facing object.
+const _captureOwners = new Map(); // pointerId -> element currently holding the capture
+
+/// Release `pointerId` from whichever element holds it (the registry), falling
+/// back to `fallback` (the app canvas). Fires `lostpointercapture` through the
+/// holder's own release method and clears every bookkeeping entry. Used by the
+/// pointer bridge when a touch contact ends or is cancelled.
+export function releasePointerCaptureFor(pointerId, fallback) {
+  const owner = _captureOwners.get(pointerId);
+  if (owner && typeof owner.hasPointerCapture === "function" && owner.hasPointerCapture(pointerId) &&
+      typeof owner.releasePointerCapture === "function") {
+    owner.releasePointerCapture(pointerId);
+    return;
+  }
+  if (owner) _captureOwners.delete(pointerId);
+  if (fallback && typeof fallback.hasPointerCapture === "function" && fallback.hasPointerCapture(pointerId) &&
+      typeof fallback.releasePointerCapture === "function") {
+    fallback.releasePointerCapture(pointerId);
+  }
+}
+
 export const pointerCaptureMethods = {
   setPointerCapture(pointerId) {
     const held = this._pointerCaptures || (this._pointerCaptures = new Set());
     if (held.has(pointerId)) return;
+    // Capture moves to this element: drop it from a previous holder first, which
+    // fires `lostpointercapture` on the old target exactly as the spec's capture
+    // override does.
+    const previous = _captureOwners.get(pointerId);
+    if (previous && previous !== this && typeof previous.hasPointerCapture === "function" &&
+        previous.hasPointerCapture(pointerId) && typeof previous.releasePointerCapture === "function") {
+      previous.releasePointerCapture(pointerId);
+    }
     held.add(pointerId);
+    _captureOwners.set(pointerId, this);
     fireCapture(this, "gotpointercapture", pointerId);
   },
   releasePointerCapture(pointerId) {
     if (!this._pointerCaptures || !this._pointerCaptures.delete(pointerId)) return;
+    if (_captureOwners.get(pointerId) === this) _captureOwners.delete(pointerId);
     fireCapture(this, "lostpointercapture", pointerId);
   },
   hasPointerCapture(pointerId) {

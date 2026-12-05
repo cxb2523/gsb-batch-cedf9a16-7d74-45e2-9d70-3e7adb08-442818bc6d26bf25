@@ -8,6 +8,17 @@ globalThis.reportError = (error) => reported.push(error);
 const { createIndexedDB, memoryStorage, fileStorage, IDBKeyRange, IDBCursorWithValue } = await import("../src/idb/api.js");
 
 const settle = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+// Wait for an observable state instead of a fixed sleep: an empty transaction
+// commits through chained timer steps, and on a timer-coarsened machine the
+// fixed 5ms drain can observe it still "committing". The assertions below are
+// unchanged; this only waits for the same committed state they check.
+const waitFor = async (predicate, timeout = 4000) => {
+  const deadline = Date.now() + timeout;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("waitFor condition not reached within " + timeout + "ms");
+    await settle(5);
+  }
+};
 const promise = (request) => new Promise((resolve, reject) => {
   request.onsuccess = () => resolve(request.result);
   request.onerror = (event) => { event.preventDefault(); reject(request.error); };
@@ -55,7 +66,17 @@ function open(factory, name, version, upgrade) {
   assert.throws(() => store.put("late", 3), (e) => e.name === "TransactionInactiveError", "after it committed");
   const later = db.transaction("s", "readwrite");
   const laterStore = later.objectStore("s");
-  await settle(5);
+  // An empty readwrite transaction auto-commits through the scheduler; wait
+  // until objectStore() reports the finished state rather than assuming a
+  // fixed drain is long enough on a slow/coarse-timer host.
+  await waitFor(() => {
+    try {
+      later.objectStore("s");
+      return false;
+    } catch (e) {
+      return e.name === "InvalidStateError";
+    }
+  });
   assert.throws(() => laterStore.put("x", 9), (e) => e.name === "TransactionInactiveError", "after the task that made it");
   assert.throws(() => later.objectStore("s"), (e) => e.name === "InvalidStateError", "an empty transaction has committed by then");
   const ro = db.transaction("s");

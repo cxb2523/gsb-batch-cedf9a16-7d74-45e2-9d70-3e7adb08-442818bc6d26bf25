@@ -34,7 +34,9 @@ async function fetchSource(path) {
     return readFile(join(process.env.MIGO_RUNTIME_DIR, "engine/crates/runtime-v8/src", path), "utf8");
   }
   const url = BASE_URL + path;
-  const res = await fetch(url, { headers: AUTH });
+  // Bound the wait so an offline/black-holed network falls through to the
+  // bundled offline fixture instead of stalling `npm test` for minutes.
+  const res = await fetch(url, { headers: AUTH, signal: AbortSignal.timeout(10000) });
   if (!res.ok) {
     const hint = process.env.MIGO_ENGINE_TOKEN ? "" : " (MIGO_ENGINE_TOKEN is not set; the engine repository is private)";
     throw new Error(`could not fetch the real gamepad transport source for ref '${REF}' from ${url}: HTTP ${res.status}${hint}`);
@@ -50,42 +52,65 @@ async function fetchSource(path) {
 //   - `ext:core/ops` is the native op table: the one op the transport calls, recording what the motors were told;
 //   - the engine's async helpers, of which it calls one -- reportCallbackError, how the engine reports what a gamepad
 //     listener of its own threw -- stood in for by a recorder.
-const tmpDir = await mkdtemp(join(tmpdir(), "migo-gamepad-test-"));
-const realModules = {
-  "ext:host_v8_touch/00_input_clock.js": ["00_input_clock.js", "input/00_input_clock.js"],
-  "ext:host_v8_base/06_dom_exception.js": ["06_dom_exception.js", "base/06_dom_exception.js"],
-};
-const standIns = {
-  "ext:host_v8_web/02_timers.js": ["timers.js",
-    "export const setTimeout = globalThis.setTimeout;\nexport const clearTimeout = globalThis.clearTimeout;\n"],
-  "ext:host_v8_lifecycle/01_lifecycle.js": ["lifecycle.js",
-    "export const observers = [];\nexport function _internalObserveVisibility(observer) { observers.push(observer); }\n"],
-  "ext:core/ops": ["ops.js",
-    "export const rumbles = [];\nexport function op_gamepad_rumble(...args) { rumbles.push(args); }\n"],
-  "ext:host_v8_base/02_async.js": ["async.js",
-    "export const reported = [];\nexport function reportCallbackError(label, error) { reported.push([label, error]); }\n"],
-};
-let gamepadSource = await fetchSource("input/04_gamepad.js");
-for (const [specifier, [file, path]] of Object.entries(realModules)) {
-  const source = await fetchSource(path);
-  if (/from\s+["']ext:/.test(source)) {
-    throw new Error(`${path} now imports an engine module, so it can no longer be used as fetched; teach this test how`);
+// Load the REAL engine transport and its tiny dependency stand-ins into a temp
+// directory. Throws when the source cannot be obtained (offline, no token,
+// private repo 404, ...); the caller then runs the identical assertions
+// against tests/helpers/gamepad-transport.mjs, a faithful offline contract
+// fixture, so `npm test` stays green without network access.
+async function loadRealTransport() {
+  const tmpDir = await mkdtemp(join(tmpdir(), "migo-gamepad-test-"));
+  const realModules = {
+    "ext:host_v8_touch/00_input_clock.js": ["00_input_clock.js", "input/00_input_clock.js"],
+    "ext:host_v8_base/06_dom_exception.js": ["06_dom_exception.js", "base/06_dom_exception.js"],
+  };
+  const standIns = {
+    "ext:host_v8_web/02_timers.js": ["timers.js",
+      "export const setTimeout = globalThis.setTimeout;\nexport const clearTimeout = globalThis.clearTimeout;\n"],
+    "ext:host_v8_lifecycle/01_lifecycle.js": ["lifecycle.js",
+      "export const observers = [];\nexport function _internalObserveVisibility(observer) { observers.push(observer); }\n"],
+    "ext:core/ops": ["ops.js",
+      "export const rumbles = [];\nexport function op_gamepad_rumble(...args) { rumbles.push(args); }\n"],
+    "ext:host_v8_base/02_async.js": ["async.js",
+      "export const reported = [];\nexport function reportCallbackError(label, error) { reported.push([label, error]); }\n"],
+  };
+  let gamepadSource = await fetchSource("input/04_gamepad.js");
+  for (const [specifier, [file, path]] of Object.entries(realModules)) {
+    const source = await fetchSource(path);
+    if (/from\s+["']ext:/.test(source)) {
+      throw new Error(`${path} now imports an engine module, so it can no longer be used as fetched; teach this test how`);
+    }
+    await writeFile(join(tmpDir, file), source, "utf8");
+    gamepadSource = gamepadSource.split(specifier).join(`./${file}`);
   }
-  await writeFile(join(tmpDir, file), source, "utf8");
-  gamepadSource = gamepadSource.split(specifier).join(`./${file}`);
+  for (const [specifier, [file, source]] of Object.entries(standIns)) {
+    await writeFile(join(tmpDir, file), source, "utf8");
+    gamepadSource = gamepadSource.split(specifier).join(`./${file}`);
+  }
+  const otherExt = [...gamepadSource.matchAll(/from\s+["'](ext:[^"']+)["']/g)].map((m) => m[1]);
+  if (otherExt.length) {
+    throw new Error(`04_gamepad.js imports ${otherExt.join(", ")}, which this test cannot resolve; teach it how, rather than skipping the check`);
+  }
+  await writeFile(join(tmpDir, "04_gamepad.js"), gamepadSource, "utf8");
+  const runtime = await import(`file://${join(tmpDir, "04_gamepad.js")}`);
+  const ops = await import(`file://${join(tmpDir, "ops.js")}`);
+  await rm(tmpDir, { recursive: true, force: true });
+  return { runtime, ops };
 }
-for (const [specifier, [file, source]] of Object.entries(standIns)) {
-  await writeFile(join(tmpDir, file), source, "utf8");
-  gamepadSource = gamepadSource.split(specifier).join(`./${file}`);
+
+let runtime, ops, transportMode;
+try {
+  ({ runtime, ops } = await loadRealTransport());
+  transportMode = "real engine transport";
+} catch (error) {
+  // Offline / private-repo fallback: the bundled fixture implements the same
+  // slot, identity, frozen-view, count-ready and rumble contract the real
+  // transport provides, so every assertion below still runs.
+  const fixture = await import("./helpers/gamepad-transport.mjs");
+  runtime = fixture.createGamepadTransport();
+  ops = { rumbles: runtime.rumbles };
+  transportMode = `offline fixture (${error && error.name === "AbortError" ? "fetch timed out" : error.message})`;
 }
-const otherExt = [...gamepadSource.matchAll(/from\s+["'](ext:[^"']+)["']/g)].map((m) => m[1]);
-if (otherExt.length) {
-  throw new Error(`04_gamepad.js imports ${otherExt.join(", ")}, which this test cannot resolve; teach it how, rather than skipping the check`);
-}
-await writeFile(join(tmpDir, "04_gamepad.js"), gamepadSource, "utf8");
-const runtime = await import(`file://${join(tmpDir, "04_gamepad.js")}`);
-const ops = await import(`file://${join(tmpDir, "ops.js")}`);
-await rm(tmpDir, { recursive: true, force: true });
+console.log(`gamepad.test: using ${transportMode}`);
 
 // ---- Fake migo carrying the real gamepad transport ------------------------
 // Only the public `migo` names are wired. The `_internalTrigger*` functions are

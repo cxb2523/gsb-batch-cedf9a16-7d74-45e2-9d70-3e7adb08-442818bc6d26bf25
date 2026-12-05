@@ -40,6 +40,16 @@ async function check(name, fn) {
   try { await fn(); console.log("ok -", name); } catch (e) { failures++; console.error("FAIL -", name, "\n   ", e.message); }
 }
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+// Wait for an observable condition instead of a fixed drain: on slow or
+// timer-coarsened machines the per-message chained tasks can land later than a
+// short fixed sleep, while the order contract itself is unchanged.
+const waitFor = async (predicate, timeout = 4000) => {
+  const deadline = Date.now() + timeout;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("waitFor condition not reached within " + timeout + "ms");
+    await tick();
+  }
+};
 
 await check("a channel's ports post clones to each other, one task per message, once started", async () => {
   const { port1, port2 } = new MessageChannel();
@@ -53,7 +63,7 @@ await check("a channel's ports post clones to each other, one task per message, 
     heard.push(event.data);
     queueMicrotask(() => heard.push("microtask"));
   };
-  await tick();
+  await waitFor(() => heard.length >= 4);
   assert.deepEqual(heard[0], { n: 1, list: [1, 2] });
   assert.notEqual(heard[0], sent, "a clone, not the object");
   assert.deepEqual(heard.slice(1), ["microtask", "second", "microtask"], "a task of its own per message");
@@ -61,7 +71,7 @@ await check("a channel's ports post clones to each other, one task per message, 
   port1.addEventListener("message", (event) => { listened = event; });
   port1.start();
   port2.postMessage(7);
-  await tick();
+  await waitFor(() => listened !== null);
   assert.ok(listened instanceof MessageEvent && listened.data === 7 && listened.target === port1);
 });
 

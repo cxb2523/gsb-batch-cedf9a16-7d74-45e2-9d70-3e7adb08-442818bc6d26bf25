@@ -51,6 +51,27 @@ export function getGamepads() {
 }
 
 /*
+ * Ensure a disconnect event carries the SAME pad object already reporting
+ * `connected === false`. The runtime transport flips its frozen view's live
+ * `connected` getter before delivering the notification (and the adapter is a
+ * pass-through, so that object is what content stored from getGamepads). A
+ * simpler transport may hand over a plain mutable record whose flag is still
+ * `true` (or absent): mark that exact object here, in place, so the event and
+ * the slot content never contradict each other. On the runtime's frozen /
+ * accessor views the write is either unnecessary (the getter already reads
+ * false) or throws in strict mode and is ignored -- the transport owns that
+ * live flag, and the object identity is preserved either way.
+ */
+function markDisconnected(pad) {
+  if (!pad || typeof pad !== "object" || pad.connected === false) return;
+  try {
+    pad.connected = false;
+  } catch {
+    // Frozen view or read-only accessor: the transport's own state decides.
+  }
+}
+
+/*
  * Route the runtime's connect/disconnect notifications to a browser-shaped
  * dispatch, given by the caller so this module needs no opinion about what a
  * "window" is.
@@ -69,6 +90,7 @@ export function connectGamepadEvents(dispatch) {
     // `event.gamepad === navigator.getGamepads()[gamepad.index]` holds for a
     // connected pad -- the identity content compares against between frames.
     const gamepad = payload != null && payload.gamepad != null ? payload.gamepad : null;
+    if (type === "gamepaddisconnected") markDisconnected(gamepad);
     dispatch(new GamepadEvent(type, { gamepad }));
   };
 
