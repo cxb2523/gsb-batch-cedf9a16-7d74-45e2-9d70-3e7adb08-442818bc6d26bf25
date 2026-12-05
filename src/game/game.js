@@ -192,6 +192,14 @@ export class Game {
     this.schedule = defaultSchedule();
     this.fireResult = null;
     this.report = null;
+    /* The shelf viewer's current generation. dressPot stamps a token on
+       every piece it dresses; Back and the next showPiece invalidate it
+       so a superseded exact-field decode can never commit. _viewSettled is
+       the current view's restoration promise, which the card waits on. */
+    this._viewing = null;
+    this._viewToken = null;
+    this._viewSettled = null;
+    this._viewSurface = null;
     this.firing = { t: 0, dur: 42, temp: 20, running: false, rising: true, moved: 0 };
 
     this._basis = {};
@@ -2923,7 +2931,7 @@ export class Game {
    * the same drag that turns it while you are glazing turns it here.
    */
   showPiece(p, back) {
-    if (!p || !p.clay) { back(); return; }
+    if (!p || !p.clay) { back?.(); return; }
     /* Everything the viewer is about to overwrite, put somewhere safe.
        dressPot rebuilds the profile buffer and the glaze field in
        place, because those are the only ones there are — and the shelf
@@ -2933,8 +2941,17 @@ export class Game {
        player had spent the whole phase putting on it. The field is
        copied raw rather than through snapshot(), which downsamples
        192x160 to 64x48 and would hand back a blurred version of their
-       work. */
-    this._stash = this._stashPot();
+       work.
+
+       The stash is taken only on a REAL entry into the viewer. Going to
+       the card and back re-opens this same overlay (see
+       _openPieceOverlay) and must not re-stash a pot that is already
+       dressed as p — doing so would overwrite the live-wheel stash with
+       p's own field/colours, and the final Back would "restore" the
+       viewed piece instead of the work on the wheel. A rapid switch
+       straight between two pieces keeps the original stash for the same
+       reason. */
+    if (!this._viewing) this._stash = this._stashPot();
     this._viewing = p;
     /* The soft overlay deliberately leaves the room visible, which is
        the point — but it leaves the working panels visible too, and a
@@ -2955,6 +2972,18 @@ export class Game {
     const h = this.pb.top || 12;
     this.eng.rig.frame(new THREE.Vector3(0, h * 0.5, 0), Math.max(26, h * 3.4), 1.12, 0.9);
 
+    this._openPieceOverlay(p, back);
+  }
+
+  /**
+   * The viewer's overlay markup and buttons, without re-dressing the
+   * pot. Used both by showPiece and by the card's Back button: the card
+   * replaces the overlay but leaves the dressed piece, its token and its
+   * restoration promise intact, so returning from the card must not run
+   * dressPot a second time (which would flash the blank intermediate and
+   * start a competing restoration).
+   */
+  _openPieceOverlay(p, back) {
     const names = (p.glazes ?? []).map((id) => GLAZE_BY_ID[id]?.name).filter(Boolean);
     const bodyName = BODIES.find((b) => b.id === p.body)?.name ?? '';
     this.hud.openOverlay(`
@@ -2974,13 +3003,25 @@ export class Game {
 
     this.hud.bind('[data-a="b"]', () => {
       this.audio.click();
+      /* Invalidate this view's generation BEFORE restoring the wheel.
+         Any exact decode still in flight holds the old token; when it
+         settles its check fails and its private buffer is dropped, so
+         the late callback cannot touch the field, the texture or the
+         material after the player has left. */
+      this._viewToken = null;
+      this._viewSettled = null;
+      this._viewSurface = null;
       this._viewing = null;
+      clearTimeout(this._cardT);
       document.getElementById('hud')?.classList.remove('viewing');
       this._restorePot(this._stash);
       this._stash = null;
-      back();
+      back?.();
     });
-    this.hud.bind('[data-a="card"]', () => { this.audio.click(); this.showCard(p, () => this.showPiece(p, back)); });
+    this.hud.bind('[data-a="card"]', () => {
+      this.audio.click();
+      this.showCard(p, () => this._openPieceOverlay(p, back));
+    });
   }
 
   /**
@@ -3022,6 +3063,16 @@ export class Game {
     const img = document.getElementById('card-img');
     const refresh = () => { img.src = build().toDataURL('image/png'); };
     refresh();
+    /* The first preview is the immediate frame (the thumbnail or the
+       honest blank while the exact inflate is running). When the viewed
+       piece's exact field lands, repaint the preview from that field so
+       the card the player sees matches what Save/Share will capture.
+       If the card has already been left, the img is detached and the
+       refresh is skipped. */
+    const settled = this._viewSettled;
+    if (settled && img) {
+      settled.then(() => { if (img.isConnected) { try { refresh(); } catch (e) { /* keep the first preview */ } } });
+    }
     for (const id of ['card-caption', 'card-sign']) {
       document.getElementById(id)?.addEventListener('input', () => {
         clearTimeout(this._cardT);
@@ -3033,13 +3084,29 @@ export class Game {
       this.audio.click();
       const sig = document.getElementById('card-sign')?.value ?? '';
       if (sig.trim()) { this.save.potter = sig.trim(); SaveIO.save(this.save); }
+      /* Give the viewed piece's exact restoration a moment to land before
+         grabbing the frame. The token guard in dressPot guarantees the
+         live canvas can only ever show THIS piece's field — an export
+         taken before landing captures its own honest intermediate, never
+         a previous piece's glaze. The race caps the wait so a stalled
+         stream still exports the best available frame. */
+      try {
+        await Promise.race([
+          this._viewSettled ?? Promise.resolve(),
+          new Promise((r) => setTimeout(r, 1200)),
+        ]);
+      } catch (e) { /* use whatever frame is on screen */ }
       const name = (p.title || 'celadon').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
       const how = await handOver(build(), name || 'celadon', `${p.title || 'A pot'} — made in CELADON`);
       if (how === 'downloaded') this.hud.toast('Saved to your downloads.', 'good');
       else if (how === 'shared') this.hud.toast('Sent.', 'good');
       else if (how === 'failed') this.hud.toast('Could not make the picture.', 'hot');
     });
-    this.hud.bind('[data-a="b"]', () => { this.audio.click(); back(); });
+    this.hud.bind('[data-a="b"]', () => {
+      this.audio.click();
+      clearTimeout(this._cardT);
+      back();
+    });
   }
 
   /** Copy the live pot aside before the viewer dresses it in an old one. */
@@ -3059,9 +3126,16 @@ export class Game {
   /** And put it back, exactly as it was. */
   _restorePot(st) {
     if (!st) return;
-    this.field.data.set(st.field);
-    this.field._push?.();
+    /* Restore the raw field through the same commit path an exact
+       landing uses (full CPU set + full GPU push), then rebuild the live
+       profile and RE-BIND the field's meridian tables to it. dressPot
+       rebound them to the viewed piece's clay; without this the glaze
+       tools back in the working phase would map against the old piece's
+       geometry. */
+    if (this.field.commitDecoded) this.field.commitDecoded(st.field);
+    else { this.field.data.set(st.field); this.field._push?.(); }
     if (this.clay) this.pb.build(this.clay);
+    this.field.bindProfile(this.pb);
     const u = this.mat.userData.u;
     u.uFired.value = st.fired; u.uWet.value = st.wet;
     u.uBisque.value = st.bisque; u.uVitrified.value = st.vitrified;

@@ -78,6 +78,13 @@ export class GlazeField {
   clear() {
     this.data.fill(0);
     this.runHistory = 0;
+    // The whole field was zeroed, so the GPU copy has to be re-uploaded
+    // across ALL rows. _push() only does that when dirty is false; a
+    // partial _touch() range left over from the last stroke would otherwise
+    // leave stale half-floats in the texture — which is how a viewer's
+    // blank intermediate kept sampling the previous piece's glaze.
+    this.dirty = false;
+    this._lo = GH; this._hi = -1;
     this._push();
   }
 
@@ -527,10 +534,24 @@ export class GlazeField {
     }
   }
 
-  /** Read back a v2 snapshot. Async, for the same reason. */
-  async restoreExact(snap) {
-    if (!snap || snap.v !== 2 || !snap.z) return false;
-    if (typeof DecompressionStream !== 'function') return false;
+  /**
+   * Read a v2 snapshot into a PRIVATE buffer, touching nothing on this
+   * field.
+   *
+   * The viewer restores an old piece while the shared 192x160 field is
+   * the only field there is: a decode that wrote straight into
+   * `this.data` could land after the player had switched to another piece
+   * (or left the viewer), and its write + texture push would overwrite the
+   * new piece's glaze before any guard in the caller ran. Decoding into a
+   * fresh array lets the caller validate its view generation first and
+   * commit with {@link commitDecoded} only while it is still current.
+   *
+   * Async for the same reason snapshotExact is. Returns null when the
+   * snapshot is unusable or the runtime has no DecompressionStream.
+   */
+  async decodeExact(snap) {
+    if (!snap || snap.v !== 2 || !snap.z) return null;
+    if (typeof DecompressionStream !== 'function') return null;
     try {
       const bin = atob(snap.z);
       const raw = new Uint8Array(bin.length);
@@ -544,20 +565,41 @@ export class GlazeField {
       const cells = N / 4;
       if (planar.length !== N) {
         console.warn(`celadon: snapshot is ${planar.length} bytes, this field is ${N}`);
-        return false;
+        return null;
       }
+      const out = new Float32Array(N);
       for (let c = 0; c < 4; c++) {
         const scale = c === 3 ? 1 : 0.7;
         for (let k = 0; k < cells; k++) {
-          this.data[k * 4 + c] = (planar[c * cells + k] / 255) * scale;
+          out[k * 4 + c] = (planar[c * cells + k] / 255) * scale;
         }
       }
-      this._push();
-      return true;
+      return out;
     } catch (e) {
       console.warn('celadon: could not read the exact snapshot', e);
-      return false;
+      return null;
     }
+  }
+
+  /**
+   * Commit a decoded buffer as the live field and push it to the GPU.
+   * This is the only point at which an exact restoration touches the
+   * shared field / texture, so callers must check their view token
+   * immediately before calling it (the check and this call run in one
+   * synchronous continuation).
+   */
+  commitDecoded(decoded) {
+    if (!decoded || decoded.length !== this.data.length) return false;
+    this.data.set(decoded);
+    this.dirty = false;          // full-range push, as for clear()
+    this._push();
+    return true;
+  }
+
+  /** Read back a v2 snapshot straight into this field. Async. */
+  async restoreExact(snap) {
+    const decoded = await this.decodeExact(snap);
+    return decoded ? this.commitDecoded(decoded) : false;
   }
 
   snapshot(sw = 64, sh = 48) {
