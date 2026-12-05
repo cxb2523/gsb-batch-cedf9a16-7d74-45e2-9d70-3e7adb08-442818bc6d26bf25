@@ -1,0 +1,34 @@
+{
+	"name": "q5play",
+	"version": "4.6.1",
+	"author": "quinton-ashley",
+	"license": "SEE LICENSE IN LICENSE.md",
+	"description": "A beginner friendly, web-based game engine that uses q5.js WebGPU for graphics and Box2D v3 WASM for physics.",
+	"main": "q5play.js",
+	"types": "q5play.d.ts",
+	"homepage": "https://q5play.org",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/q5play/q5play.git"
+	},
+	"keywords": [
+		"q5",
+		"p5play",
+		"p5.play",
+		"p5js",
+		"p5xjs",
+		"p5.js",
+		"p5"
+	],
+	"scripts": {
+		"multi": "ws --https --cors.embedder-policy require-corp --cors.opener-policy same-origin --directory .",
+		"v": "npm version patch --force",
+		"V": "npm version minor --force",
+		"version": "git add -A",
+		"postversion": "git push"
+	},
+	"dependencies": {
+		"box2d3-wasm": "^6.0.0",
+		"q5": "^4.10.1"
+	}
+}
