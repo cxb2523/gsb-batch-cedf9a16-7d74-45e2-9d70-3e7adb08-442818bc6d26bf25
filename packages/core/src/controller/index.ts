@@ -10,6 +10,8 @@ export {
   type PainterLayerGroupState,
   type PainterLayerNodeState,
   type PainterLayerState,
+  type PainterStrokeOptions,
+  type PainterStrokeState,
   type PainterTool,
   type RegisterBrushPresetOptions,
 } from './PainterController'

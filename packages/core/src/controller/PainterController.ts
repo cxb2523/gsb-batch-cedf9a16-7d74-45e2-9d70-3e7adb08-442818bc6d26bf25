@@ -1,5 +1,11 @@
 import type { Emitter } from 'mitt'
-import type { BrushEngineRegistry, BrushPreset, BrushPresetId, BrushPresetSummary } from '../brush'
+import type {
+  BrushEngineFromPresetOptions,
+  BrushEngineRegistry,
+  BrushPreset,
+  BrushPresetId,
+  BrushPresetSummary,
+} from '../brush'
 import type {
   CreateLayerGroupOptions,
   CreateLayerOptions,
@@ -10,15 +16,28 @@ import type {
 } from '../document'
 import type { BlendMode, LayerGroup, LayerMaskRef, RasterLayer } from '../document/RasterLayer'
 import type { LayerTransform } from '../math'
-import type { RGBA } from '../types'
+import type {
+  BrushDab,
+  BrushEngine,
+  BrushInputPoint,
+  CompositeMode,
+  DirtyRect,
+  RGBA,
+  StrokePatch,
+  SurfaceBackend,
+} from '../types'
 import mitt from 'mitt'
 import {
   clonePreset,
+  createBrushEngineFromPreset,
   createDefaultBrushEngineRegistry,
   createDefaultBrushPresetRegistry,
   DEFAULT_BRUSH_PRESET_ID,
+  isSmudgeBrushEngine,
   toBrushPresetSummary,
 } from '../brush'
+import { UndoManager } from '../document/UndoManager'
+import { documentToLayer, empty, fromCircle, isEmpty, isIdentityTransform, union } from '../math'
 
 export type PainterTool = 'brush' | 'eraser' | (string & {})
 
@@ -106,8 +125,20 @@ export interface PainterControllerEvents {
   'brush:change': PainterBrushState
   'layers:change': { layers: PainterLayerState[], layerTree: PainterLayerNodeState[], activeLayerId: string | null }
   'history:change': PainterHistoryState
+  /** Emitted whenever a stroke begins or ends (`null` = idle). */
+  'stroke:change': PainterStrokeState | null
   [key: string]: unknown
   [key: symbol]: unknown
+}
+
+/** Options for {@link PainterController.beginStroke}. */
+export interface PainterStrokeOptions {
+  /** Override the paint layer; defaults to the document's active layer. */
+  layerId?: string
+  /** Override the tool recorded for this stroke; defaults to the controller tool. */
+  tool?: PainterTool
+  /** Override the composite mode; defaults to `erase` for an eraser tool. */
+  compositeMode?: CompositeMode
 }
 
 export interface PainterControllerOptions {
@@ -119,6 +150,14 @@ export interface PainterControllerOptions {
   brush?: Partial<PainterBrushState>
   brushPresets?: readonly BrushPreset[]
   brushEngineRegistry?: BrushEngineRegistry
+  /**
+   * Pixel backend strokes are painted onto. When supplied, the controller owns
+   * the full stroke lifecycle (brush state → engine dabs → surface → undo
+   * patch); when omitted, stroke methods return empty patches.
+   */
+  surface?: SurfaceBackend
+  /** Undo sink for committed stroke patches; a fresh manager is created if omitted. */
+  undoManager?: UndoManager
 }
 
 export interface PainterControllerBinding {
@@ -126,6 +165,39 @@ export interface PainterControllerBinding {
   document: Document
   /** Optional stroke history source; omitted history starts as unavailable. */
   history?: PainterHistorySource
+}
+
+/**
+ * A stroke in progress.
+ *
+ * The paint target is frozen at `beginStroke`; layer switches or deletions that
+ * happen mid-stroke rebind `targetLayerId` (or cancel the stroke) instead of
+ * letting the eventual patch land on the old layer.
+ */
+export interface PainterStrokeState {
+  /** Layer the stroke paints onto right now (document raster layer id). */
+  layerId: string
+  /** Original layer at stroke start; used to detect mid-stroke rebinding. */
+  startedOnLayerId: string
+  /** Preset used for this stroke. */
+  presetId: BrushPresetId
+  tool: PainterTool
+  compositeMode: CompositeMode
+  pointCount: number
+}
+
+/** Internal stroke bookkeeping (engine + frozen transform are not public). */
+interface ActiveStroke {
+  layerId: string
+  startedOnLayerId: string
+  presetId: BrushPresetId
+  tool: PainterTool
+  compositeMode: CompositeMode
+  pointCount: number
+  /** Engine frozen for this stroke (never mutated by later preset switches). */
+  engine: BrushEngine
+  /** Layer transform snapshot used to map document dabs into layer space. */
+  engineTransform?: LayerTransform
 }
 
 /** Minimal history surface consumed by framework-facing controller state. */
@@ -201,6 +273,19 @@ export class PainterController {
   private activeLayerId: string | null
   private historyState: PainterHistoryState
 
+  /** Pixel backend strokes paint onto; `null` disables stroke painting. */
+  private surface: SurfaceBackend | null
+  /** Undo sink for committed stroke patches. */
+  private readonly undoManager: UndoManager
+  /**
+   * Engine bound to the current brush state. Rebuilt whenever the brush state
+   * changes (and right before every stroke) so engine dabs never lag the
+   * controller state.
+   */
+  private brushEngine: BrushEngine | null = null
+  /** Stroke in progress, or `null` when idle. */
+  private stroke: ActiveStroke | null = null
+
   constructor(options: PainterControllerOptions) {
     this.document = options.document
     this.history = options.history ?? null
@@ -217,6 +302,14 @@ export class PainterController {
           canRedo: options.history.canRedo(),
         }
       : { canUndo: false, canRedo: false }
+    this.surface = options.surface ?? null
+    this.undoManager = options.undoManager ?? new UndoManager()
+    if (this.surface)
+      this.undoManager.attach(this.surface)
+
+    // Build the engine once up front so `getBrushEngine()` always reflects the
+    // current brush state, mirroring the integrated painter.
+    this.brushEngine = this.createBrushEngine()
 
     this.bindSources()
   }
@@ -245,6 +338,232 @@ export class PainterController {
     this.emitter.emit('tool:change', tool)
   }
 
+  /**
+   * Attach (or detach, with `null`) the pixel backend strokes paint onto.
+   *
+   * The controller re-points its undo manager at the new backend and rebuilds
+   * the engine from the current brush state so the next stroke uses it.
+   */
+  attachSurface(surface: SurfaceBackend | null): void {
+    this.cancelStroke()
+    this.surface = surface
+    if (surface)
+      this.undoManager.attach(surface)
+    this.brushEngine = this.createBrushEngine()
+  }
+
+  /** The engine bound to the current brush state; `null` before construction. */
+  getBrushEngine(): BrushEngine | null {
+    return this.brushEngine
+  }
+
+  /** The stroke in progress, if any; a defensive copy. */
+  getActiveStroke(): PainterStrokeState | null {
+    if (!this.stroke)
+      return null
+    return {
+      layerId: this.stroke.layerId,
+      startedOnLayerId: this.stroke.startedOnLayerId,
+      presetId: this.stroke.presetId,
+      tool: this.stroke.tool,
+      compositeMode: this.stroke.compositeMode,
+      pointCount: this.stroke.pointCount,
+    }
+  }
+
+  /** Whether a stroke is in progress. */
+  isStroking(): boolean {
+    return this.stroke !== null
+  }
+
+  /**
+   * Begin a stroke on the active layer.
+   *
+   * The current brush state is pushed into a freshly built engine *before* the
+   * first dab, so switching preset / custom brush and then painting can never
+   * reuse the previous stroke's parameters. Returns `false` when there is no
+   * active raster layer or no surface.
+   */
+  beginStroke(options: PainterStrokeOptions = {}): boolean {
+    if (this.stroke)
+      this.endStroke()
+
+    const layerId = options.layerId ?? this.activeLayerId
+    if (!layerId || !this.surface)
+      return false
+    const layer = this.document.getLayer(layerId)
+    if (!layer)
+      return false
+
+    const tool = options.tool ?? this.tool
+    const compositeMode: CompositeMode = options.compositeMode ?? (tool === 'eraser' ? 'erase' : 'normal')
+
+    // Rebuild from the *current* brush state right before the stroke starts so
+    // the stroke dabs always match the controller state at paint time.
+    this.brushEngine = this.createBrushEngine()
+    const engine = this.brushEngine
+    engine.beginStroke({
+      color: { ...this.brushState.color },
+      baseSize: this.brushState.size,
+    })
+
+    this.surface.beginStroke(layerId)
+    this.stroke = {
+      layerId,
+      startedOnLayerId: layerId,
+      presetId: this.brushState.presetId,
+      tool,
+      compositeMode,
+      pointCount: 0,
+      engine,
+      engineTransform: cloneTransform(layer.transform),
+    }
+    this.emitter.emit('stroke:change', this.getActiveStroke())
+    return true
+  }
+
+  /**
+   * Add an input point to the running stroke and paint its dabs.
+   *
+   * Returns the dab dirty rects. No-ops (and returns `[]`) when no stroke is
+   * running or when the stroke's layer has been deleted/changed.
+   */
+  addStrokePoint(point: BrushInputPoint): DirtyRect[] {
+    const active = this.stroke
+    const surface = this.surface
+    if (!active || !surface)
+      return []
+
+    // If the stroke's layer disappeared since the last point, discard the
+    // stroke rather than painting onto (or recording) the old layer.
+    if (!this.isStrokeTargetAlive(active)) {
+      this.discardStroke(active)
+      return []
+    }
+
+    active.pointCount += 1
+    const dabs = active.engine.addPoint(point)
+    return this.paintDabs(active, dabs, surface)
+  }
+
+  /**
+   * Finish the running stroke and return its undo patch.
+   *
+   * The patch is owned by the stroke's target layer. It is recorded in the undo
+   * manager only when it carries a non-empty region on a live layer; a stroke
+   * whose layer was deleted mid-way is discarded, contributes no history, and
+   * returns an empty patch.
+   */
+  endStroke(): StrokePatch | null {
+    const active = this.stroke
+    if (!active)
+      return null
+
+    if (!this.isStrokeTargetAlive(active)) {
+      this.discardStroke(active)
+      return null
+    }
+
+    const surface = this.surface
+    this.stroke = null
+    this.emitter.emit('stroke:change', null)
+    if (!surface)
+      return null
+
+    this.paintDabs(active, active.engine.endStroke(), surface)
+    const patch = surface.endStroke(active.layerId)
+
+    if (isEmpty(patch.rect) || !this.document.getLayer(patch.layerId)) {
+      this.emitHistoryChange()
+      return patch
+    }
+
+    this.undoManager.record(patch)
+    this.undoManagerChanged(patch)
+    return patch
+  }
+
+  /** Abandon the running stroke without recording any undo patch. */
+  cancelStroke(): void {
+    const active = this.stroke
+    if (!active)
+      return
+    this.discardStroke(active)
+  }
+
+  /**
+   * Discard a running stroke: its partial pixels are reverted on the surface
+   * (when the target layer still exists) and no undo patch is recorded.
+   */
+  private discardStroke(stroke: ActiveStroke): void {
+    this.stroke = null
+    this.emitter.emit('stroke:change', null)
+
+    if (!this.surface)
+      return
+
+    // A deleted layer is already cleaned up by its backend; calling endStroke
+    // on it would fail. Only revert when the layer is still alive.
+    if (!this.document.getLayer(stroke.layerId))
+      return
+
+    const patch = this.surface.endStroke(stroke.layerId)
+    if (!isEmpty(patch.rect))
+      this.surface.applyPatch(patch, 'undo')
+  }
+
+  /**
+   * Move a running stroke onto a different layer.
+   *
+   * The already-painted pixels on the old layer are reverted (so an uncommitted
+   * stroke can never leave stray pixels there), then a fresh engine built from
+   * the current brush state continues the stroke on `nextLayerId`. When there
+   * is no live target left the stroke is simply discarded.
+   */
+  private rebindStroke(stroke: ActiveStroke, nextLayerId: string | null): void {
+    const surface = this.surface
+    const previousLayerId = stroke.layerId
+
+    if (surface) {
+      // Close the old layer's backend stroke and revert its partial pixels.
+      const previousPatch = surface.endStroke(previousLayerId)
+      if (!isEmpty(previousPatch.rect) && this.document.getLayer(previousPatch.layerId))
+        surface.applyPatch(previousPatch, 'undo')
+    }
+
+    const nextLayer = nextLayerId ? this.document.getLayer(nextLayerId) : undefined
+    if (!surface || !nextLayerId || !nextLayer) {
+      this.stroke = null
+      this.emitter.emit('stroke:change', null)
+      return
+    }
+
+    // Rebuild the engine so continued dabs use the current brush state, then
+    // re-begin on the new layer.
+    const engine = this.createBrushEngine()
+    this.brushEngine = engine
+    engine.beginStroke({
+      color: { ...this.brushState.color },
+      baseSize: this.brushState.size,
+    })
+    surface.beginStroke(nextLayerId)
+
+    stroke.layerId = nextLayerId
+    stroke.startedOnLayerId = nextLayerId
+    stroke.engine = engine
+    stroke.engineTransform = cloneTransform(nextLayer.transform)
+    stroke.pointCount = 0
+    this.emitter.emit('stroke:change', this.getActiveStroke())
+  }
+
+  undoStroke(): void {
+    this.undoManager.undo()
+  }
+
+  redoStroke(): void {
+    this.undoManager.redo()
+  }
+
   bind(binding: PainterControllerBinding): void {
     this.unbindSources()
     this.document = binding.document
@@ -252,19 +571,13 @@ export class PainterController {
     this.layers = snapshotLayers(this.document.layers)
     this.layerTree = snapshotLayerTree(this.document.layerTree)
     this.activeLayerId = this.document.activeLayerId
-    this.historyState = this.history
-      ? {
-          canUndo: this.history.canUndo(),
-          canRedo: this.history.canRedo(),
-        }
-      : { canUndo: false, canRedo: false }
     this.bindSources()
+    this.refreshHistoryState()
     this.emitter.emit('layers:change', {
       layers: cloneLayerStates(this.layers),
       layerTree: cloneLayerNodeStates(this.layerTree),
       activeLayerId: this.activeLayerId,
     })
-    this.emitter.emit('history:change', { ...this.historyState })
   }
 
   setActiveLayer(id: string): void {
@@ -346,11 +659,17 @@ export class PainterController {
   private bindSources(): void {
     this.document.on('layers:change', this.handleLayersChange)
     this.history?.on('history:change', this.handleHistoryChange)
+    // The internal undo manager is usually *not* the injected history source;
+    // subscribe to it too so strokes recorded by the controller flip canUndo.
+    if (this.history !== this.undoManager)
+      this.undoManager.on('history:change', this.handleHistoryChange)
   }
 
   private unbindSources(): void {
     this.document.off('layers:change', this.handleLayersChange)
     this.history?.off('history:change', this.handleHistoryChange)
+    if (this.history !== this.undoManager)
+      this.undoManager.off('history:change', this.handleHistoryChange)
   }
 
   private setBrushPreset(presetId: BrushPresetId): void {
@@ -444,10 +763,15 @@ export class PainterController {
       presets: this.snapshotBrushPresetSummaries(),
     }
     if (activeRemoved) {
+      // A stroke that started on the removed preset keeps its frozen engine;
+      // anything painted from now on must use the fallback preset's parameters,
+      // so the engine is rebuilt from the fallback state below.
       const fallback = this.brushPresets.find(preset => preset.id === DEFAULT_BRUSH_PRESET_ID)
         ?? this.brushPresets[0]
       if (fallback)
         this.setBrushPreset(fallback.id)
+      else
+        this.emitBrushChange()
     }
     else {
       this.emitBrushChange()
@@ -573,6 +897,75 @@ export class PainterController {
 
   private emitBrushChange(): void {
     this.emitter.emit('brush:change', cloneBrushState(this.brushState))
+    // Keep the engine in step with the controller state while idle. Mid-stroke
+    // changes are intentionally *not* retroactive: the running stroke already
+    // captured its engine, and the next `beginStroke` rebuilds from this state.
+    if (!this.stroke)
+      this.brushEngine = this.createBrushEngine()
+  }
+
+  private createBrushEngine(): BrushEngine {
+    const preset = this.brushPresets.find(item => item.id === this.brushState.presetId)
+      ?? this.brushPresets.find(item => item.id === DEFAULT_BRUSH_PRESET_ID)
+      ?? this.brushPresets[0]
+    if (!preset) {
+      // Unreachable through the public API (there is always at least one
+      // preset), but keep the engine contract total.
+      return createBrushEngineFromPreset(
+        { id: DEFAULT_BRUSH_PRESET_ID, name: 'Pen', engine: 'simple', tipId: 'round-hard', size: 10, opacity: 1, spacing: 0.22, hardness: 0 },
+        {},
+        this.brushEngineRegistry,
+      )
+    }
+
+    return createBrushEngineFromPreset(preset, brushEngineOptions(this.brushState), this.brushEngineRegistry)
+  }
+
+  /** Paint engine dabs onto the stroke's surface layer, returning dirty rects. */
+  private paintDabs(stroke: ActiveStroke, dabs: BrushDab[], surface: SurfaceBackend): DirtyRect[] {
+    let dirty: DirtyRect = empty()
+
+    for (const dab of dabs) {
+      const localDab = toLayerLocalDab(dab, stroke.engineTransform)
+
+      if (isSmudgeBrushEngine(stroke.engine)) {
+        const sampleRegion = surface.sampleRegion
+        if (sampleRegion) {
+          const sample = sampleRegion.call(
+            surface,
+            stroke.layerId,
+            fromCircle(localDab.x, localDab.y, localDab.radius),
+            { dab: localDab },
+          )
+          surface.paintDab(stroke.layerId, stroke.engine.prepareDab(localDab, sample), 'normal')
+        }
+        else {
+          surface.paintDab(stroke.layerId, localDab, stroke.compositeMode)
+        }
+      }
+      else {
+        surface.paintDab(stroke.layerId, localDab, stroke.compositeMode)
+      }
+
+      dirty = union(dirty, fromCircle(localDab.x, localDab.y, localDab.radius))
+    }
+
+    return isEmpty(dirty) ? [] : [dirty]
+  }
+
+  /** Whether the running stroke's target layer still exists in the document. */
+  private isStrokeTargetAlive(stroke: ActiveStroke): boolean {
+    return Boolean(this.document.getLayer(stroke.layerId))
+  }
+
+  private undoManagerChanged(patch: StrokePatch): void {
+    // `record` already fired `history:change` through `handleHistoryChange`;
+    // announce the commit so hosts can react to the owned patch.
+    this.emitter.emit('stroke:commit', patch)
+  }
+
+  private emitHistoryChange(): void {
+    this.refreshHistoryState()
   }
 
   private snapshotBrushPresetSummaries(): BrushPresetSummary[] {
@@ -583,6 +976,21 @@ export class PainterController {
     this.layers = snapshotLayers(event.layers)
     this.layerTree = snapshotLayerTree(event.layerTree)
     this.activeLayerId = event.activeLayerId
+
+    // A layer switch / deletion mid-stroke must never let the eventual patch
+    // land on the old layer. If the stroke's own layer was deleted, drop the
+    // stroke (its pixels are gone with the layer); otherwise a switch to a new
+    // active layer rebinds the stroke: the old layer's uncommitted pixels are
+    // reverted and painting continues on the new layer. Already-committed
+    // patches are always untouched.
+    const stroke = this.stroke
+    if (stroke) {
+      if (!this.document.getLayer(stroke.layerId))
+        this.discardStroke(stroke)
+      else if (this.activeLayerId && this.activeLayerId !== stroke.layerId)
+        this.rebindStroke(stroke, this.activeLayerId)
+    }
+
     this.emitter.emit('layers:change', {
       layers: cloneLayerStates(this.layers),
       layerTree: cloneLayerNodeStates(this.layerTree),
@@ -590,10 +998,65 @@ export class PainterController {
     })
   }
 
-  private handleHistoryChange = (event: PainterHistoryState): void => {
-    this.historyState = { ...event }
+  private handleHistoryChange = (_event: PainterHistoryState): void => {
+    this.refreshHistoryState()
+  }
+
+  /**
+   * Recompute the history snapshot from both the controller's stroke undo
+   * manager and the injected history source (when it is a different object).
+   */
+  private refreshHistoryState(): void {
+    this.historyState = {
+      canUndo: this.undoManager.canUndo() || (this.history?.canUndo() ?? false),
+      canRedo: this.undoManager.canRedo() || (this.history?.canRedo() ?? false),
+    }
     this.emitter.emit('history:change', { ...this.historyState })
   }
+}
+
+/**
+ * Resolve the engine factory options from controller brush state.
+ *
+ * This is the single place where "controller brush state → engine parameters"
+ * is defined, so every rebuilt engine reads the same current values.
+ */
+function brushEngineOptions(brush: PainterBrushState): BrushEngineFromPresetOptions {
+  return {
+    opacity: brush.opacity,
+    spacing: brush.spacing,
+    hardness: brush.hardness,
+    flow: brush.flow,
+    baseSize: brush.size,
+    smudge: brush.smudge,
+    colorAmount: brush.colorAmount,
+    dilution: brush.dilution,
+    persistence: brush.persistence,
+    wetEdge: brush.wetEdge,
+    density: brush.density,
+    paperTextureId: brush.paperTextureId,
+    paperTextureStrength: brush.paperTextureStrength,
+  }
+}
+
+/**
+ * Map a document-space dab into the target layer's local pixel space.
+ *
+ * Brush math stays in document space (D2); only the final dab position is
+ * mapped through the layer's inverse transform. Mirrors the `@saier` adapter so
+ * headless and integrated painting land on the same pixels.
+ */
+function toLayerLocalDab(dab: BrushDab, transform: LayerTransform | undefined): BrushDab {
+  if (isIdentityTransform(transform))
+    return dab
+
+  const local = documentToLayer({ x: dab.x, y: dab.y }, transform!)
+  const scale = (Math.abs(transform!.scaleX) + Math.abs(transform!.scaleY)) / 2 || 1
+  return { ...dab, x: local.x, y: local.y, radius: dab.radius / scale }
+}
+
+function cloneTransform(transform: LayerTransform | undefined): LayerTransform | undefined {
+  return transform ? { ...transform } : undefined
 }
 
 function normalizeBrushState(
