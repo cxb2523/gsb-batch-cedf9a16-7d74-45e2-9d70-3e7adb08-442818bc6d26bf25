@@ -1157,7 +1157,8 @@ window.__require = function e(t, n, o) {
           }).union().repeatForever().start(),
             this.lineNode.children[0].active = !1,
             this.fruitS = ["PuTaoS", "YingTaoS", "JuZiS", "NingMengS", "MiHouTaoS", "XiHongShiS", "TaoS", "BoLuoS", "YeZiS", "XiGuaS"],
-            this.createOneFruit(firstFruit) // 第一个水果
+            FruitQueue.reset(), // 每局/重开场景时重置待落水果队列
+            this.createOneFruit(FruitQueue.peek()) // 第一个水果，来自待落水果队列
         }, t.prototype.update = function (e) {
           a.default.GameUpdateCtrl, this.lineNode.children[0].y - n.Instance.fruitHeigth < 100 && this.lineNode.children[0].y - n.Instance.fruitHeigth >= 0 && (this.lineNode.children[0].active = !0), this.lineNode.children[0].y - n.Instance.fruitHeigth > 100 && (this.lineNode.children[0].active = !1)
         }, t.prototype.end = function () {
@@ -1606,23 +1607,16 @@ window.__require = function e(t, n, o) {
         }, t.prototype.onTouchEnd = function (e) {
           var t = this;
           i.default.playerTouch && null != a.default.Instance.targetFruit && 1 == this.touchNum && (this.touchNum = 0, a.default.Instance.targetFruit.getComponent(cc.PhysicsCircleCollider).radius = a.default.Instance.targetFruit.height / 2, a.default.Instance.targetFruit.getComponent(cc.PhysicsCircleCollider).apply(), a.default.Instance.targetFruit.getComponent(cc.RigidBody).active = true,a.default.Instance.targetFruit.getComponent(cc.RigidBody).type = cc.RigidBodyType.Dynamic, a.default.Instance.targetFruit.getComponent(cc.RigidBody).linearVelocity = cc.v2(0, -800), a.default.Instance.targetFruit = null,
-            // 生成指定水果
+            // 生成下一颗水果：当前待落水果已经落下，先消费队列头部，再用新的队首生成
             this.scheduleOnce(function () {
-              if (setFruits) {
-                let {startFruits} =  setFruits;
-                i.default.GameUpdateCtrl && (startFruits.length > t.createFruitCount ?
-                  (a.default.Instance.createOneFruit(startFruits[t.createFruitCount]), t.createFruitCount++) :
-                  (a.default.Instance.createOneFruit(setFruits.randomFunction()), t.createFruitCount++))
-              } else {
-                i.default.GameUpdateCtrl && (0 == t.createFruitCount ? (a.default.Instance.createOneFruit(0),
-                  t.createFruitCount++) : 1 == t.createFruitCount ? (a.default.Instance.createOneFruit(0),
-                  t.createFruitCount++) : 2 == t.createFruitCount ? (a.default.Instance.createOneFruit(1),
-                  t.createFruitCount++) : 3 == t.createFruitCount ? (a.default.Instance.createOneFruit(2),
-                  t.createFruitCount++) : 4 == t.createFruitCount ? (a.default.Instance.createOneFruit(2),
-                  t.createFruitCount++) : 5 == t.createFruitCount ? (a.default.Instance.createOneFruit(3),
-                  t.createFruitCount++) : t.createFruitCount > 5 &&
-                  (a.default.Instance.createOneFruit(s.default.RandomInteger(0, 5)),
-                    t.createFruitCount++))
+              // 仅在游戏正常运行（GameUpdateCtrl）时推进队列，避免结束流程中与实际落果脱节
+              if (i.default.GameUpdateCtrl) {
+                FruitQueue.consume(); // 标记当前待落项已落下，队列按配置推进
+                var nextFruitNum = FruitQueue.peek();
+                if (nextFruitNum !== null) {
+                  a.default.Instance.createOneFruit(nextFruitNum);
+                  t.createFruitCount++;
+                }
               }
             }, .5))
         }, t.prototype.closeTouch = function () {
@@ -2001,10 +1995,15 @@ window.__require = function e(t, n, o) {
           this.UpdateScoreLabel(e), this.lerpCtrl && this.lerpNumFunc(this.passlevelYQ), this.levelPanel.children[1].getComponent(cc.Label).string = s.default.Instance.GetLevel().toString()
         }, t.prototype.adsButtonFunc = function () {
           if (clickChangeFruit) {
+            // 每次点击最多换一次；队列空/无待落水果时 swapHead 返回 null，不产生任何落果变化。
+            // 新水果来自待落水果队列，会保留到该水果真正落下，且落在当前允许的随机区间内。
             if(gameFunction.default.Instance.targetFruit) {
-              gameFunction.default.Instance.targetFruit.destroy();
-              gameFunction.default.Instance.targetFruit = null;
-              gameFunction.default.Instance.createOneFruit(Math.floor(Math.random()*6));
+              var changedFruitNum = FruitQueue.swapHead();
+              if (changedFruitNum !== null) {
+                gameFunction.default.Instance.targetFruit.destroy();
+                gameFunction.default.Instance.targetFruit = null;
+                gameFunction.default.Instance.createOneFruit(changedFruitNum);
+              }
             }
             return;
           }
