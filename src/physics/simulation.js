@@ -125,6 +125,11 @@ function validateConfig(config) {
 
 /** @type {number[]} */
 const NO_PAIRS = [];
+/**
+ * Empty set of contact keys, reused when a collision pass found no pairs.
+ * @type {ReadonlySet<string>}
+ */
+const NO_CONTACT_KEYS = new Set();
 /** Outcomes of an encounter between two touching bodies. */
 const MERGE = 0;
 const BOUNCE = 1;
@@ -162,7 +167,10 @@ export class Simulation {
 	#impacts = new ImpactLog(MAX_IMPACTS, createRng(0x1a2b3c));
 	/**
 	 * Outcome of the current encounter of every pair that is touching, keyed by their
-	 * ids (`"low,high"`). Seeded rolls keep runs reproducible.
+	 * ids (`"low,high"`). The same ledger is reused by every adaptive substep of an
+	 * outer step; entries are dropped only when the pair separates at a step boundary,
+	 * when collisions are disabled, or immediately when a referenced body is merged or
+	 * removed. Seeded rolls keep runs reproducible.
 	 *
 	 * @type {Map<string, number>}
 	 */
@@ -191,6 +199,19 @@ export class Simulation {
 	/** @returns {Readonly<SimulationConfig>} */
 	get config() {
 		return this.#config;
+	}
+
+	/**
+	 * The live encounter ledger: each key `"lowId,highId"` maps to the verdict rolled
+	 * when that pair first touched ({@link MERGE}, {@link BOUNCE} or {@link PASS}).
+	 * Adaptive substeps share this one map; records are removed only on separation at a
+	 * step boundary, when collisions are switched off, or when a referenced body is
+	 * merged or removed. The map is exposed for inspection and tests; do not mutate it.
+	 *
+	 * @returns {Map<string, number>}
+	 */
+	get contacts() {
+		return this.#contacts;
 	}
 
 	/**
@@ -235,11 +256,22 @@ export class Simulation {
 	 * @returns {number} Number of bodies removed.
 	 */
 	removeWhere(predicate) {
-		const before = this.bodies.length;
-		this.bodies = this.bodies.filter((b) => !predicate(b));
-		const removed = before - this.bodies.length;
-		if (removed > 0) this.revision++;
-		return removed;
+		/** @type {Body[]} */
+		const kept = [];
+		/** @type {number[]} */
+		const removedIds = [];
+		for (const body of this.bodies) {
+			if (predicate(body)) removedIds.push(body.id);
+			else kept.push(body);
+		}
+		this.bodies = kept;
+		if (removedIds.length > 0) {
+			// Retired bodies must not leave encounter records behind that a later body
+			// (which always receives a fresh id) could be matched against.
+			this.#forgetContactsForIds(removedIds);
+			this.revision++;
+		}
+		return removedIds.length;
 	}
 
 	/** Removes all bodies and resets the clock. */
@@ -286,7 +318,16 @@ export class Simulation {
 		const substeps = (this.lastSubsteps = this.#substepsFor(dt));
 		this.#stiffness = 0;
 		const h = dt / substeps;
-		for (let k = 0; k < substeps && this.bodies.length > 0; k++) this.#substep(h, true);
+		/** @type {ReadonlySet<string>} */
+		let lastContactKeys = NO_CONTACT_KEYS;
+		for (let k = 0; k < substeps && this.bodies.length > 0; k++) {
+			// Every substep reuses the same contact ledger; the set returned is the
+			// pairs this substep found, and the last one defines what is still touching.
+			lastContactKeys = this.#substep(h, true);
+		}
+		// Discard encounters that have truly separated by the end of the outer step.
+		// Temporary misses inside the substep loop never reach this prune.
+		this.#pruneContacts(lastContactKeys);
 		this.#lastStiffness = this.#stiffness;
 	}
 
@@ -331,11 +372,20 @@ export class Simulation {
 		);
 		applyDrag(state, config.drag, h / 2);
 
+		/** @type {number[]} */
 		let merges = NO_PAIRS;
-		if (config.mergeChance + config.bounceChance === 0) this.#contacts.clear();
-		else {
+		/**
+		 * Contact keys found in this substep; returned for the step-boundary prune.
+		 * @type {ReadonlySet<string>}
+		 */
+		let contactKeys = NO_CONTACT_KEYS;
+		if (config.mergeChance + config.bounceChance === 0) {
+			// Collisions disabled: no encounter records may be retained.
+			this.#contacts.clear();
+		} else {
 			const contacts = this.#sortContacts(this.#grid.find(state));
 			merges = contacts.merges;
+			contactKeys = contacts.keys;
 			if (contacts.bounces.length > 0) {
 				// Resting contacts touch every step; only real hits are worth reporting.
 				const { bounces } = contacts;
@@ -347,13 +397,24 @@ export class Simulation {
 
 		if (merges.length > 0) {
 			recordImpacts(state, merges, IMPACT_MERGE, this.#impacts, -Infinity);
+			// Collect the ids absorbed by this merge before the body list is replaced,
+			// so their contact records are invalidated at once (the replacement body
+			// gets a fresh id and must not inherit the old verdict).
+			/** @type {Set<number>} */
+			const mergedIds = new Set();
+			for (let k = 0; k < merges.length; k += 2) {
+				mergedIds.add(this.bodies[merges[k]].id);
+				mergedIds.add(this.bodies[merges[k + 1]].id);
+			}
 			const result = mergeOverlapping(this.bodies, merges, () => this.#nextId++);
 			this.bodies = result.bodies;
+			this.#forgetContactsForIds(mergedIds);
 			this.mergeCount += result.merged;
 			this.revision++;
 		}
 
 		this.#removeNonFinite();
+		return contactKeys;
 	}
 
 	/**
@@ -362,43 +423,145 @@ export class Simulation {
 	 * outcome while they stay in contact (so a pair can't flip from passing through to
 	 * merging halfway); once they separate, their next meeting is rolled afresh.
 	 *
+	 * The fixed-step path runs this once per step and rebuilds the ledger from the
+	 * pairs found then, exactly as before (same rolls, same RNG sequence). With
+	 * adaptive substeps every substep of one outer step shares the SAME ledger and only
+	 * upserts verdicts: a pair missed by one substep's overlap search (for instance
+	 * right after a positional correction) keeps its outcome instead of being re-rolled.
+	 * The outer step prunes pairs that are still absent in its final substep.
+	 *
 	 * @param {number[]} pairs From {@link findOverlappingPairs}.
+	 * @returns {{ merges: number[], bounces: number[], keys: ReadonlySet<string> }}
 	 */
 	#sortContacts(pairs) {
 		const { mergeChance, bounceChance } = this.#config;
+		const adaptive = this.#config.adaptive;
 		if (mergeChance >= 1 || bounceChance >= 1) {
-			this.#contacts.clear();
+			if (!adaptive) {
+				// Deterministic verdict: no rolls, and clearing the ledger preserves the
+				// historical fixed-step behavior and its random sequence.
+				this.#contacts.clear();
+				return mergeChance >= 1
+					? { merges: pairs, bounces: NO_PAIRS, keys: NO_CONTACT_KEYS }
+					: { merges: NO_PAIRS, bounces: pairs, keys: NO_CONTACT_KEYS };
+			}
+			// Adaptive: record the deterministic verdict in the shared ledger so the
+			// inspection surface stays truthful; merge/removal invalidation and the
+			// step-boundary prune still keep the ledger coherent.
+			/** @type {Set<string>} */
+			const keys = new Set();
+			for (let k = 0; k < pairs.length; k += 2) {
+				const key = this.#contactKey(
+					this.bodies[pairs[k]].id,
+					this.bodies[pairs[k + 1]].id,
+				);
+				keys.add(key);
+				this.#contacts.set(key, mergeChance >= 1 ? MERGE : BOUNCE);
+			}
 			return mergeChance >= 1
-				? { merges: pairs, bounces: NO_PAIRS }
-				: { merges: NO_PAIRS, bounces: pairs };
+				? { merges: pairs, bounces: NO_PAIRS, keys }
+				: { merges: NO_PAIRS, bounces: pairs, keys };
 		}
 		/** @type {number[]} */
 		const merges = [];
 		/** @type {number[]} */
 		const bounces = [];
 		const bodies = this.bodies;
-		const previous = this.#contacts;
-		/** @type {Map<string, number>} */
-		const current = new Map();
+		const ledger = this.#contacts;
+
+		if (!adaptive) {
+			// One collision pass per step: rebuild the ledger from the pairs touching
+			// now. Pairs absent from this set have separated and roll again next time.
+			/** @type {Map<string, number>} */
+			const current = new Map();
+			for (let k = 0; k < pairs.length; k += 2) {
+				const i = pairs[k];
+				const j = pairs[k + 1];
+				const key = this.#contactKey(bodies[i].id, bodies[j].id);
+				let outcome = ledger.get(key);
+				if (outcome === undefined) {
+					const roll = this.#collisionRng();
+					outcome =
+						roll < mergeChance
+							? MERGE
+							: roll < mergeChance + bounceChance
+								? BOUNCE
+								: PASS;
+				}
+				current.set(key, outcome);
+				if (outcome === MERGE) merges.push(i, j);
+				else if (outcome === BOUNCE) bounces.push(i, j);
+			}
+			this.#contacts = current;
+			return { merges, bounces, keys: new Set(current.keys()) };
+		}
+
+		// Adaptive substep: reuse the ledger shared by the whole outer step. A key seen
+		// before (in an earlier substep or a previous step) keeps its verdict; only a
+		// genuinely new pair consumes a roll. Keys found here feed the boundary prune.
+		/** @type {Set<string>} */
+		const keys = new Set();
 		for (let k = 0; k < pairs.length; k += 2) {
 			const i = pairs[k];
 			const j = pairs[k + 1];
-			const a = bodies[i].id;
-			const b = bodies[j].id;
-			const key = a < b ? `${a},${b}` : `${b},${a}`;
-			let outcome = previous.get(key);
+			const key = this.#contactKey(bodies[i].id, bodies[j].id);
+			keys.add(key);
+			let outcome = ledger.get(key);
 			if (outcome === undefined) {
 				const roll = this.#collisionRng();
 				outcome =
 					roll < mergeChance ? MERGE : roll < mergeChance + bounceChance ? BOUNCE : PASS;
+				ledger.set(key, outcome);
 			}
-			current.set(key, outcome);
 			if (outcome === MERGE) merges.push(i, j);
 			else if (outcome === BOUNCE) bounces.push(i, j);
 		}
-		// Pairs no longer touching are forgotten: their next encounter rolls again.
-		this.#contacts = current;
-		return { merges, bounces };
+		return { merges, bounces, keys };
+	}
+
+	/**
+	 * Canonical ledger key for a pair of body ids (the smaller id first).
+	 *
+	 * @param {number} a
+	 * @param {number} b
+	 * @returns {string}
+	 */
+	#contactKey(a, b) {
+		return a < b ? `${a},${b}` : `${b},${a}`;
+	}
+
+	/**
+	 * Deletes every ledger entry naming one of `ids`. Called immediately after a
+	 * merge or body removal so records of retired bodies cannot linger; replacement
+	 * bodies always receive fresh ids and therefore never inherit an old verdict.
+	 *
+	 * @param {Iterable<number>} ids
+	 */
+	#forgetContactsForIds(ids) {
+		if (this.#contacts.size === 0) return;
+		/** @type {Set<number>} */
+		const dead = ids instanceof Set ? ids : new Set(ids);
+		if (dead.size === 0) return;
+		for (const key of this.#contacts.keys()) {
+			const comma = key.indexOf(",");
+			if (dead.has(Number(key.slice(0, comma))) || dead.has(Number(key.slice(comma + 1)))) {
+				this.#contacts.delete(key);
+			}
+		}
+	}
+
+	/**
+	 * Drops ledger entries whose pair was not touching in the outer step's final
+	 * substep. This is the adaptive path's only separation point: a pair missed by an
+	 * intermediate substep keeps its record.
+	 *
+	 * @param {ReadonlySet<string>} activeKeys
+	 */
+	#pruneContacts(activeKeys) {
+		if (this.#contacts.size === 0) return;
+		for (const key of this.#contacts.keys()) {
+			if (!activeKeys.has(key)) this.#contacts.delete(key);
+		}
 	}
 
 	#removeNonFinite() {
